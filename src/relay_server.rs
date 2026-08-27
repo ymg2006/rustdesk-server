@@ -25,18 +25,42 @@ use std::{
     io::prelude::*,
     io::Error,
     net::{IpAddr, SocketAddr},
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::atomic::{AtomicU64, AtomicUsize, Ordering},
 };
 
 type Usage = (usize, usize, usize, usize);
 
+struct ActiveConnectionGuard;
+
+impl ActiveConnectionGuard {
+    fn new() -> Self {
+        ACTIVE_CONNS.fetch_add(1, Ordering::Relaxed);
+        Self
+    }
+}
+
+impl Drop for ActiveConnectionGuard {
+    fn drop(&mut self) {
+        ACTIVE_CONNS.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+struct PendingPeer {
+    generation: u64,
+    stream: Box<dyn StreamTrait>,
+    // The first side's connection stays counted while its stream is parked in
+    // PEERS and later while the second side owns it during relay().
+    guard: ActiveConnectionGuard,
+}
+
 lazy_static::lazy_static! {
-    static ref PEERS: Mutex<HashMap<String, Box<dyn StreamTrait>>> = Default::default();
+    static ref PEERS: Mutex<HashMap<String, PendingPeer>> = Default::default();
     static ref USAGE: RwLock<HashMap<String, Usage>> = Default::default();
     static ref BLACKLIST: RwLock<HashSet<String>> = Default::default();
     static ref BLOCKLIST: RwLock<HashSet<String>> = Default::default();
 }
 
+static NEXT_PENDING_RELAY_ID: AtomicU64 = AtomicU64::new(1);
 static DOWNGRADE_THRESHOLD_100: AtomicUsize = AtomicUsize::new(66); // 0.66
 static DOWNGRADE_START_CHECK: AtomicUsize = AtomicUsize::new(1_800_000); // in ms
 static LIMIT_SPEED: AtomicUsize = AtomicUsize::new(32 * 1024 * 1024); // in bit/s
@@ -92,6 +116,8 @@ pub async fn start_with_bind(bind_addr: Option<IpAddr>, port: &str, key: &str) -
                 &key,
             )
             .await;
+            // Avoid a tight listener recreate loop on persistent EMFILE/ENFILE.
+            sleep(0.25).await;
         }
     };
     let listen_signal = crate::common::listen_signal();
@@ -346,8 +372,15 @@ async fn io_loop(
                 match res {
                     Ok((stream, addr))  => {
                         stream.set_nodelay(true).ok();
-                        ACTIVE_CONNS.fetch_add(1, Ordering::Relaxed);
-                        handle_connection(stream, addr, &limiter, key, false).await;
+                        handle_connection(
+                            stream,
+                            addr,
+                            &limiter,
+                            key,
+                            false,
+                            ActiveConnectionGuard::new(),
+                        )
+                        .await;
                     }
                     Err(err) => {
                        log::error!("listener.accept failed: {}", err);
@@ -359,8 +392,15 @@ async fn io_loop(
                 match res {
                     Ok((stream, addr))  => {
                         stream.set_nodelay(true).ok();
-                        ACTIVE_CONNS.fetch_add(1, Ordering::Relaxed);
-                        handle_connection(stream, addr, &limiter, key, true).await;
+                        handle_connection(
+                            stream,
+                            addr,
+                            &limiter,
+                            key,
+                            true,
+                            ActiveConnectionGuard::new(),
+                        )
+                        .await;
                     }
                     Err(err) => {
                        log::error!("listener2.accept failed: {}", err);
@@ -372,7 +412,15 @@ async fn io_loop(
                 match res {
                     Ok((stream, addr))  => {
                         stream.set_nodelay(true).ok();
-                        handle_connection(stream, addr, &limiter, key, false).await;
+                        handle_connection(
+                            stream,
+                            addr,
+                            &limiter,
+                            key,
+                            false,
+                            ActiveConnectionGuard::new(),
+                        )
+                        .await;
                     }
                     Err(err) => {
                        log::error!("console listener.accept failed: {}", err);
@@ -390,6 +438,7 @@ async fn handle_connection(
     limiter: &Limiter,
     key: &str,
     ws: bool,
+    guard: ActiveConnectionGuard,
 ) {
     let ip = hbb_common::try_into_v4(addr).ip();
     // Peek first byte to detect hbbs status query (sends 0x00).
@@ -398,12 +447,11 @@ async fn handle_connection(
         let mut buf = [0u8; 1];
         if let Ok(Ok(_)) = hbb_common::timeout(100, stream.peek(&mut buf)).await {
             if buf[0] == 0x00 {
-                let count = ACTIVE_CONNS.load(Ordering::Relaxed);
+                let count = ACTIVE_CONNS.load(Ordering::Relaxed).saturating_sub(1);
                 let resp = format!("{{\"connections\":{}}}", count);
                 tokio::spawn(async move {
                     let _ = stream.try_write(resp.as_bytes());
                 });
-                ACTIVE_CONNS.fetch_sub(1, Ordering::Relaxed);
                 return;
             }
         }
@@ -411,6 +459,7 @@ async fn handle_connection(
     if !ws && ip.is_loopback() {
         let limiter = limiter.clone();
         tokio::spawn(async move {
+            let _guard = guard;
             let mut stream = stream;
             let mut buffer = [0; 1024];
             if let Ok(Ok(n)) = timeout(1000, stream.read(&mut buffer[..])).await {
@@ -419,21 +468,18 @@ async fn handle_connection(
                     stream.write(res.as_bytes()).await.ok();
                 }
             }
-            ACTIVE_CONNS.fetch_sub(1, Ordering::Relaxed);
         });
         return;
     }
     let ip = ip.to_string();
     if BLOCKLIST.read().await.get(&ip).is_some() {
         log::info!("{} blocked", ip);
-        ACTIVE_CONNS.fetch_sub(1, Ordering::Relaxed);
         return;
     }
     let key = key.to_owned();
     let limiter = limiter.clone();
     tokio::spawn(async move {
-        allow_err!(make_pair(stream, addr, &key, limiter, ws).await);
-        ACTIVE_CONNS.fetch_sub(1, Ordering::Relaxed);
+        allow_err!(make_pair(stream, addr, &key, limiter, ws, guard).await);
     });
 }
 
@@ -443,42 +489,30 @@ async fn make_pair(
     key: &str,
     limiter: Limiter,
     ws: bool,
+    guard: ActiveConnectionGuard,
 ) -> ResultType<()> {
     if ws {
         use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
         let callback = |req: &Request, response: Response| {
             let headers = req.headers();
-            // X-Real-IP / X-Forwarded-For are trusted as-is so that the real
-            // client IP is preserved when the WebSocket port runs behind a
-            // reverse proxy (WSS). They are NOT validated: anyone who can reach
-            // this port directly can spoof an arbitrary IP, bypassing IP-based
-            // rate limiting / blocking and corrupting logged IPs. Do not expose
-            // the WebSocket port directly to untrusted networks; only the
-            // reverse proxy, which overwrites these headers, should be able to
-            // connect to it.
-            // https://github.com/rustdesk/rustdesk-server/issues/634
-            let real_ip = headers
-                .get("X-Real-IP")
-                .or_else(|| headers.get("X-Forwarded-For"))
-                .and_then(|header_value| header_value.to_str().ok());
-            if let Some(ip) = real_ip {
-                if ip.contains('.') {
-                    addr = format!("{ip}:0").parse().unwrap_or(addr);
-                } else {
-                    addr = format!("[{ip}]:0").parse().unwrap_or(addr);
-                }
-            }
+            addr = crate::common::forwarded_client_addr(addr, headers);
             Ok(response)
         };
         let ws_stream = tokio_tungstenite::accept_hdr_async(stream, callback).await?;
-        make_pair_(ws_stream, addr, key, limiter).await;
+        make_pair_(ws_stream, addr, key, limiter, guard).await;
     } else {
-        make_pair_(FramedStream::from(stream, addr), addr, key, limiter).await;
+        make_pair_(FramedStream::from(stream, addr), addr, key, limiter, guard).await;
     }
     Ok(())
 }
 
-async fn make_pair_(stream: impl StreamTrait, addr: SocketAddr, key: &str, limiter: Limiter) {
+async fn make_pair_(
+    stream: impl StreamTrait,
+    addr: SocketAddr,
+    key: &str,
+    limiter: Limiter,
+    guard: ActiveConnectionGuard,
+) {
     let mut stream = stream;
     if let Ok(Some(Ok(bytes))) = timeout(30_000, stream.recv()).await {
         if let Ok(msg_in) = RendezvousMessage::parse_from_bytes(&bytes) {
@@ -488,8 +522,15 @@ async fn make_pair_(stream: impl StreamTrait, addr: SocketAddr, key: &str, limit
                     return;
                 }
                 if !rf.uuid.is_empty() {
-                    let mut peer = PEERS.lock().await.remove(&rf.uuid);
-                    if let Some(peer) = peer.as_mut() {
+                    let max_pending = crate::common::get_arg("MAX_PENDING_RELAYS")
+                        .parse::<usize>()
+                        .unwrap_or(4096)
+                        .clamp(64, 65_536);
+                    let mut peers = PEERS.lock().await;
+                    if let Some(pending) = peers.remove(&rf.uuid) {
+                        drop(peers);
+                        let mut peer = pending.stream;
+                        let _peer_guard = pending.guard;
                         log::info!("Relayrequest {} from {} got paired", rf.uuid, addr);
                         let id = format!("{}:{}", addr.ip(), addr.port());
                         USAGE.write().await.insert(id.clone(), Default::default());
@@ -498,18 +539,47 @@ async fn make_pair_(stream: impl StreamTrait, addr: SocketAddr, key: &str, limit
                             stream.set_raw();
                             log::info!("Both are raw");
                         }
-                        if let Err(err) = relay(addr, &mut stream, peer, limiter, id.clone()).await
+                        if let Err(err) =
+                            relay(addr, &mut stream, &mut peer, limiter, id.clone()).await
                         {
                             log::info!("Relay of {} closed: {}", addr, err);
                         } else {
                             log::info!("Relay of {} closed", addr);
                         }
                         USAGE.write().await.remove(&id);
+                        // `guard` (this side) and `_peer_guard` (first side) both
+                        // stay alive until the relay session ends here.
                     } else {
+                        if peers.len() >= max_pending {
+                            log::warn!(
+                                "Rejecting relay wait {} from {}: pending limit {} reached",
+                                rf.uuid,
+                                addr,
+                                max_pending
+                            );
+                            return;
+                        }
+                        let generation = NEXT_PENDING_RELAY_ID.fetch_add(1, Ordering::Relaxed);
                         log::info!("New relay request {} from {}", rf.uuid, addr);
-                        PEERS.lock().await.insert(rf.uuid.clone(), Box::new(stream));
+                        peers.insert(
+                            rf.uuid.clone(),
+                            PendingPeer {
+                                generation,
+                                stream: Box::new(stream),
+                                guard,
+                            },
+                        );
+                        drop(peers);
                         sleep(30.).await;
-                        PEERS.lock().await.remove(&rf.uuid);
+                        let mut peers = PEERS.lock().await;
+                        // An old 30s waiter must never remove a newer pending
+                        // connection that reused the same relay UUID.
+                        if peers
+                            .get(&rf.uuid)
+                            .is_some_and(|pending| pending.generation == generation)
+                        {
+                            peers.remove(&rf.uuid);
+                        }
                     }
                 }
             }

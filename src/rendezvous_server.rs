@@ -37,9 +37,9 @@ use ipnetwork::Ipv4Network;
 
 use crate::jwt;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
-    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     sync::Arc,
     time::Instant,
 };
@@ -64,37 +64,49 @@ struct SafeTcpStreamSink {
     sink: TcpStreamSink,
     encrypt: Option<Encrypt>,
 }
+type SharedWsSink = Arc<Mutex<SafeWsSink>>;
+
 enum Sink {
     // TcpStream(TcpStreamSink),
     // Ws(WsSink),
-    Wss(SafeWsSink),
+    Wss(SharedWsSink),
     Tss(SafeTcpStreamSink),
 }
 
 impl Sink {
-    async fn send(&mut self, msg: &RendezvousMessage) {
-        if let Ok(mut bytes) = msg.write_to_bytes() {
-            match self {
-                // Sink::TcpStream(mut s) => allow_err!(s.send(Bytes::from(bytes)).await),
-                // Sink::Ws(mut s) => allow_err!(s.send(tungstenite::Message::Binary(bytes)).await),
-                Sink::Wss(s) => {
-                    if let Some(key) = s.encrypt.as_mut() {
-                        bytes = key.enc(&bytes);
-                    }
-                    allow_err!(s.sink.send(tungstenite::Message::Binary(bytes)).await)
+    async fn send(&mut self, msg: &RendezvousMessage) -> bool {
+        let Ok(mut bytes) = msg.write_to_bytes() else {
+            return false;
+        };
+        match self {
+            Sink::Wss(s) => {
+                let mut s = s.lock().await;
+                if let Some(key) = s.encrypt.as_mut() {
+                    bytes = key.enc(&bytes);
                 }
-                Sink::Tss(s) => {
-                    if let Some(key) = s.encrypt.as_mut() {
-                        bytes = key.enc(&bytes);
-                    }
-                    allow_err!(s.sink.send(Bytes::from(bytes)).await)
+                s.sink
+                    .send(tungstenite::Message::Binary(bytes))
+                    .await
+                    .is_ok()
+            }
+            Sink::Tss(s) => {
+                if let Some(key) = s.encrypt.as_mut() {
+                    bytes = key.enc(&bytes);
                 }
+                s.sink.send(Bytes::from(bytes)).await.is_ok()
             }
         }
     }
+
+    fn clone_ws(&self) -> Option<Sink> {
+        match self {
+            Sink::Wss(s) => Some(Sink::Wss(s.clone())),
+            Sink::Tss(_) => None,
+        }
+    }
 }
-type Sender = mpsc::UnboundedSender<Data>;
-type Receiver = mpsc::UnboundedReceiver<Data>;
+type Sender = mpsc::Sender<Data>;
+type Receiver = mpsc::Receiver<Data>;
 static ROTATION_RELAY_SERVER: AtomicUsize = AtomicUsize::new(0);
 type RelayServers = Vec<String>;
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -215,6 +227,41 @@ struct PunchReqEntry {
 }
 static PUNCH_REQS: Lazy<TokioMutex<Vec<PunchReqEntry>>> = Lazy::new(|| TokioMutex::new(Vec::new()));
 const PUNCH_REQ_DEDUPE_SEC: u64 = 60;
+const MAX_PUNCH_REQS: usize = 10_000;
+const PENDING_SINK_TTL_SEC: u64 = 60;
+const HOUSEKEEPING_INTERVAL_SEC: u64 = 60;
+static NEXT_CONNECTION_ID: AtomicU64 = AtomicU64::new(1);
+static DROPPED_INTERNAL_MESSAGES: AtomicUsize = AtomicUsize::new(0);
+
+fn try_queue_data(tx: &Sender, data: Data) -> bool {
+    match tx.try_send(data) {
+        Ok(()) => true,
+        Err(err) => {
+            let dropped = DROPPED_INTERNAL_MESSAGES.fetch_add(1, Ordering::Relaxed) + 1;
+            if dropped.is_power_of_two() {
+                log::warn!(
+                    "Internal hbbs queue full/closed; dropped {} messages (latest: {})",
+                    dropped,
+                    err
+                );
+            }
+            false
+        }
+    }
+}
+
+struct PendingSink {
+    connection_id: u64,
+    created_at: Instant,
+    sink: Sink,
+}
+
+#[derive(Clone)]
+struct WsRoute {
+    connection_id: u64,
+    sink: SharedWsSink,
+}
+
 static MUST_LOGIN: AtomicBool = AtomicBool::new(false);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -291,7 +338,7 @@ struct Inner {
 
 #[derive(Clone)]
 pub struct RendezvousServer {
-    tcp_punch: Arc<Mutex<HashMap<SocketAddr, Sink>>>,
+    tcp_punch: Arc<Mutex<HashMap<SocketAddr, PendingSink>>>,
     pm: PeerMap,
     tx: Sender,
     relay_servers: Arc<RelayServers>,
@@ -300,7 +347,8 @@ pub struct RendezvousServer {
     relay_loads: RelayLoads,
     rendezvous_servers: Arc<Vec<String>>,
     inner: Arc<Inner>,
-    ws_map: Arc<Mutex<HashMap<SocketAddr, Sink>>>,
+    ws_map: Arc<Mutex<HashMap<String, WsRoute>>>,
+    relay_check_running: Arc<AtomicBool>,
 }
 
 enum LoopFailure {
@@ -331,7 +379,12 @@ impl RendezvousServer {
         log::info!("serial={}", serial);
         let rendezvous_servers = get_servers(&get_arg("rendezvous-servers"), "rendezvous-servers");
         let mut socket = create_udp_listener(bind_addr, port, rmem).await?;
-        let (tx, mut rx) = mpsc::unbounded_channel::<Data>();
+        let internal_queue_capacity = get_arg("INTERNAL_QUEUE_CAPACITY")
+            .parse::<usize>()
+            .unwrap_or(8192)
+            .clamp(256, 131_072);
+        let (tx, mut rx) = mpsc::channel::<Data>(internal_queue_capacity);
+        log::info!("INTERNAL_QUEUE_CAPACITY={}", internal_queue_capacity);
         let software_url = get_arg("software-url");
         let version = hbb_common::get_version_from_url(&software_url);
         if !version.is_empty() {
@@ -373,6 +426,7 @@ impl RendezvousServer {
                 secure_tcp_sk_b,
             }),
             ws_map: Arc::new(Mutex::new(HashMap::new())),
+            relay_check_running: Arc::new(AtomicBool::new(false)),
         };
         log::info!("masks ({}): {:?}", rs.inner.mask.len(), rs.inner.mask);
         log::info!("local-ip: {:?}", rs.inner.local_ip);
@@ -482,6 +536,9 @@ impl RendezvousServer {
                         listener3 = create_tcp_listener(bind_addr, ws_port).await?;
                     }
                 }
+                // Avoid a hot recreate/error loop under EMFILE/ENFILE or other
+                // persistent listener failures.
+                tokio::time::sleep(Duration::from_millis(250)).await;
             }
         };
         let listen_signal = listen_signal();
@@ -502,16 +559,27 @@ impl RendezvousServer {
         key: &str,
     ) -> LoopFailure {
         let mut timer_check_relay = interval(Duration::from_millis(CHECK_RELAY_TIMEOUT));
+        let mut timer_housekeeping = interval(Duration::from_secs(HOUSEKEEPING_INTERVAL_SEC));
         loop {
             tokio::select! {
                 _ = timer_check_relay.tick() => {
-                    if self.relay_servers0.len() > 1 {
+                    if self.relay_servers0.len() > 1
+                        && self
+                            .relay_check_running
+                            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+                            .is_ok()
+                    {
                         let rs = self.relay_servers0.clone();
                         let tx = self.tx.clone();
+                        let running = self.relay_check_running.clone();
                         tokio::spawn(async move {
                             check_relay_servers(rs, tx).await;
+                            running.store(false, Ordering::Release);
                         });
                     }
+                }
+                _ = timer_housekeeping.tick() => {
+                    self.housekeeping().await;
                 }
                 Some(data) = rx.recv() => {
                     match data {
@@ -728,6 +796,8 @@ impl RendezvousServer {
         addr: SocketAddr,
         key: &str,
         ws: bool,
+        connection_id: u64,
+        ws_peer_id: &mut Option<String>,
     ) -> bool {
         if let Ok(msg_in) = RendezvousMessage::parse_from_bytes(bytes) {
             // log::debug!("Received TCP message from {}: {:?}", addr, msg_in);
@@ -736,7 +806,26 @@ impl RendezvousServer {
                     // B registered
                     if !rp.id.is_empty() {
                         log::trace!("New peer registered: {:?} {:?}", &rp.id, &addr);
-                        let request_pk = self.update_addr(rp.id, addr).await;
+                        let peer_id = rp.id.clone();
+                        let mut request_pk = self.update_addr(peer_id.clone(), addr).await;
+                        if ws {
+                            let route_owner = self.ws_route_owner(&peer_id).await;
+                            if route_owner.is_some_and(|owner| owner > connection_id) {
+                                // A newer WebSocket already owns this RustDesk ID.
+                                log::info!(
+                                    "Closing superseded WebSocket connection {} for peer {}",
+                                    connection_id,
+                                    peer_id
+                                );
+                                return false;
+                            }
+                            if route_owner != Some(connection_id) {
+                                // A WebSocket reconnect needs RegisterPk even when the
+                                // persisted peer key/IP did not change, otherwise there is
+                                // no route to this new connection.
+                                request_pk = true;
+                            }
+                        }
                         let mut msg_out = RendezvousMessage::new();
                         msg_out.set_register_peer_response(RegisterPeerResponse {
                             request_pk,
@@ -755,10 +844,7 @@ impl RendezvousServer {
                     }
                 }
                 Some(rendezvous_message::Union::PunchHoleRequest(ph)) => {
-                    // there maybe several attempt, so sink can be none
-                    if let Some(sink) = sink.take() {
-                        self.tcp_punch.lock().await.insert(try_into_v4(addr), sink);
-                    }
+                    self.store_pending_sink(addr, sink, ws, connection_id).await;
                     allow_err!(self.handle_tcp_punch_hole_request(addr, ph, key, ws).await);
                     return true;
                 }
@@ -769,7 +855,7 @@ impl RendezvousServer {
                         key,
                         MUST_LOGIN.load(Ordering::SeqCst),
                     ) {
-                        self.tcp_punch.lock().await.remove(&try_into_v4(addr));
+                        self.remove_pending_if_owner(addr, connection_id).await;
                         log::warn!(
                             "Relay request authorization failed from {} for peer {}: {:?}",
                             addr,
@@ -778,16 +864,16 @@ impl RendezvousServer {
                         );
                         return false;
                     }
-                    // there maybe several attempt, so sink can be none
-                    if let Some(sink) = sink.take() {
-                        self.tcp_punch.lock().await.insert(try_into_v4(addr), sink);
-                    }
-                    if let Some(peer) = self.pm.get_in_memory(&rf.id).await {
+                    self.store_pending_sink(addr, sink, ws, connection_id).await;
+                    let target_id = rf.id.clone();
+                    if let Some(peer) = self.pm.get_in_memory(&target_id).await {
                         let mut msg_out = RendezvousMessage::new();
                         rf.socket_addr = AddrMangle::encode(addr).into();
                         msg_out.set_request_relay(rf);
                         let peer_addr = peer.read().await.socket_addr;
-                        self.tx.send(Data::Msg(msg_out.into(), peer_addr)).ok();
+                        if !self.send_to_ws_peer(&target_id, &msg_out).await {
+                            try_queue_data(&self.tx, Data::Msg(msg_out.into(), peer_addr));
+                        }
                     }
                     return true;
                 }
@@ -833,6 +919,7 @@ impl RendezvousServer {
                     Self::send_to_sink(sink, msg_out).await;
                 }
                 Some(rendezvous_message::Union::RegisterPk(rk)) => {
+                    let peer_id = rk.id.clone();
                     let response = self.handle_register_pk(rk, addr, ws).await;
                     match response {
                         Err(err) => {
@@ -852,9 +939,16 @@ impl RendezvousServer {
                             });
                             Self::send_to_sink(sink, msg_out).await;
                             if ws {
-                                // for ws, we can only get addr when register_pk
-                                if let Some(sink) = sink.take() {
-                                    self.ws_map.lock().await.insert(try_into_v4(addr), sink);
+                                if !self
+                                    .register_ws_route(peer_id.clone(), connection_id, sink)
+                                    .await
+                                {
+                                    return false;
+                                }
+                                if let Some(old_id) = ws_peer_id.replace(peer_id.clone()) {
+                                    if old_id != peer_id {
+                                        self.remove_ws_route_if_owner(&old_id, connection_id).await;
+                                    }
                                 }
                             }
                             return true;
@@ -903,14 +997,17 @@ impl RendezvousServer {
     async fn peers_online_state(&mut self, peers: Vec<String>) -> BytesMut {
         let mut states = BytesMut::zeroed((peers.len() + 7) / 8);
         for (i, peer_id) in peers.iter().enumerate() {
-            if let Some(peer) = self.pm.get_in_memory(peer_id).await {
-                let elapsed = peer.read().await.last_reg_time.elapsed().as_millis() as i64;
+            let ws_online = self.has_live_ws_route(peer_id).await;
+            let recently_registered = if let Some(peer) = self.pm.get_in_memory(peer_id).await {
+                (peer.read().await.last_reg_time.elapsed().as_millis() as i64) < REG_TIMEOUT
+            } else {
+                false
+            };
+            if recently_registered || ws_online {
                 // bytes index from left to right
                 let states_idx = i / 8;
                 let bit_idx = 7 - i % 8;
-                if elapsed < REG_TIMEOUT {
-                    states[states_idx] |= 0x01 << bit_idx;
-                }
+                states[states_idx] |= 0x01 << bit_idx;
             }
         }
         states
@@ -972,16 +1069,17 @@ impl RendezvousServer {
                 )
             }
         };
-        let mut req_pk = peer.read().await.reg_pk;
-        if req_pk.1.elapsed().as_secs() > 6 {
-            req_pk.0 = 0;
-        } else if req_pk.0 > 2 {
-            return Err(TOO_FREQUENT);
-            //return Err(send_rk_res(socket, addr, TOO_FREQUENT).await);
+        if changed || !ws {
+            let mut req_pk = peer.read().await.reg_pk;
+            if req_pk.1.elapsed().as_secs() > 6 {
+                req_pk.0 = 0;
+            } else if req_pk.0 > 2 {
+                return Err(TOO_FREQUENT);
+            }
+            req_pk.0 += 1;
+            req_pk.1 = Instant::now();
+            peer.write().await.reg_pk = req_pk;
         }
-        req_pk.0 += 1;
-        req_pk.1 = Instant::now();
-        peer.write().await.reg_pk = req_pk;
         if ip_changed {
             let mut lock = IP_CHANGES.lock().await;
             if let Some((tm, ips)) = lock.get_mut(&id) {
@@ -1001,9 +1099,15 @@ impl RendezvousServer {
                 );
             }
         }
-        if changed || ws {
-            // update peer info，解决tcp过程中不更新在线时间的问题
+        if changed {
             self.pm.update_pk(id, peer, addr, rk.uuid, rk.pk, ip).await;
+        } else {
+            // No key/UUID/IP change: refresh only volatile in-memory presence.
+            // This avoids a DB UPDATE for every WebSocket RegisterPk.
+            let mut peer = peer.write().await;
+            peer.socket_addr = addr;
+            peer.last_reg_time = Instant::now();
+            peer.info.ip = ip;
         }
         Ok(register_pk_response::Result::OK)
         // let mut msg_out = RendezvousMessage::new();
@@ -1176,7 +1280,7 @@ impl RendezvousServer {
                 return Ok((msg_out, None));
             }
         }
-        let id = ph.id;
+        let id = ph.id.clone();
         // punch hole request from A, relay to B,
         // check if in same intranet first,
         // fetch local addrs if in same intranet.
@@ -1193,13 +1297,21 @@ impl RendezvousServer {
                 peer_addr,
                 elapsed
             );
-            if elapsed >= REG_TIMEOUT {
+            let target_ws = self.has_live_ws_route(&id).await;
+            if elapsed >= REG_TIMEOUT && !target_ws {
                 let mut msg_out = RendezvousMessage::new();
                 msg_out.set_punch_hole_response(PunchHoleResponse {
                     failure: punch_hole_response::Failure::OFFLINE.into(),
                     ..Default::default()
                 });
                 return Ok((msg_out, None));
+            }
+            // A WebSocket endpoint cannot accept the raw TCP/UDP direct address
+            // represented by this rendezvous correlation token. Force the relay
+            // path whenever either endpoint uses WebSocket.
+            if ws || target_ws {
+                ph.nat_type = NatType::SYMMETRIC.into();
+                ph.force_relay = true;
             }
 
             // record punch hole request (from addr -> peer id/peer_addr)
@@ -1219,6 +1331,10 @@ impl RendezvousServer {
                     }
                 }
                 if !dup {
+                    if lock.len() >= MAX_PUNCH_REQS {
+                        let drain = lock.len() + 1 - MAX_PUNCH_REQS;
+                        lock.drain(0..drain);
+                    }
                     lock.push(PunchReqEntry {
                         tm: Instant::now(),
                         from_ip,
@@ -1293,6 +1409,149 @@ impl RendezvousServer {
         }
     }
 
+    async fn ws_route_owner(&self, peer_id: &str) -> Option<u64> {
+        self.ws_map
+            .lock()
+            .await
+            .get(peer_id)
+            .map(|route| route.connection_id)
+    }
+
+    async fn register_ws_route(
+        &self,
+        peer_id: String,
+        connection_id: u64,
+        sink: &Option<Sink>,
+    ) -> bool {
+        let Some(Sink::Wss(ws_sink)) = sink.as_ref() else {
+            return false;
+        };
+        let mut routes = self.ws_map.lock().await;
+        if routes
+            .get(&peer_id)
+            .is_some_and(|route| route.connection_id > connection_id)
+        {
+            return false;
+        }
+        routes.insert(
+            peer_id,
+            WsRoute {
+                connection_id,
+                sink: ws_sink.clone(),
+            },
+        );
+        true
+    }
+
+    async fn remove_ws_route_if_owner(&self, peer_id: &str, connection_id: u64) {
+        let mut routes = self.ws_map.lock().await;
+        if routes
+            .get(peer_id)
+            .is_some_and(|route| route.connection_id == connection_id)
+        {
+            routes.remove(peer_id);
+        }
+    }
+
+    async fn has_live_ws_route(&self, peer_id: &str) -> bool {
+        let mut routes = self.ws_map.lock().await;
+        let stale = routes
+            .get(peer_id)
+            .is_some_and(|route| Arc::strong_count(&route.sink) <= 1);
+        if stale {
+            routes.remove(peer_id);
+            return false;
+        }
+        routes.contains_key(peer_id)
+    }
+
+    async fn send_to_ws_peer(&self, peer_id: &str, msg: &RendezvousMessage) -> bool {
+        let route = self.ws_map.lock().await.get(peer_id).cloned();
+        let Some(route) = route else {
+            return false;
+        };
+        let mut sink = Sink::Wss(route.sink.clone());
+        if sink.send(msg).await {
+            return true;
+        }
+        self.remove_ws_route_if_owner(peer_id, route.connection_id)
+            .await;
+        false
+    }
+
+    async fn store_pending_sink(
+        &self,
+        addr: SocketAddr,
+        sink: &mut Option<Sink>,
+        ws: bool,
+        connection_id: u64,
+    ) {
+        let pending_sink = if ws {
+            sink.as_ref().and_then(Sink::clone_ws)
+        } else {
+            sink.take()
+        };
+        if let Some(pending_sink) = pending_sink {
+            self.tcp_punch.lock().await.insert(
+                try_into_v4(addr),
+                PendingSink {
+                    connection_id,
+                    created_at: Instant::now(),
+                    sink: pending_sink,
+                },
+            );
+        }
+    }
+
+    async fn remove_pending_if_owner(&self, addr: SocketAddr, connection_id: u64) {
+        let key = try_into_v4(addr);
+        let mut pending = self.tcp_punch.lock().await;
+        if pending
+            .get(&key)
+            .is_some_and(|entry| entry.connection_id == connection_id)
+        {
+            pending.remove(&key);
+        }
+    }
+
+    async fn housekeeping(&self) {
+        self.tcp_punch
+            .lock()
+            .await
+            .retain(|_, entry| entry.created_at.elapsed().as_secs() <= PENDING_SINK_TTL_SEC);
+        self.ws_map
+            .lock()
+            .await
+            .retain(|_, route| Arc::strong_count(&route.sink) > 1);
+        IP_BLOCKER.lock().await.retain(|_, (a, b)| {
+            a.1.elapsed().as_secs() <= IP_BLOCK_DUR || b.1.elapsed().as_secs() <= DAY_SECONDS
+        });
+        IP_CHANGES
+            .lock()
+            .await
+            .retain(|_, value| value.0.elapsed().as_secs() < IP_CHANGE_DUR_X2 && value.1.len() > 1);
+
+        let protected_ws_ids: HashSet<String> = self.ws_map.lock().await.keys().cloned().collect();
+        let peer_cache_idle_sec = get_arg("PEER_CACHE_IDLE_SEC")
+            .parse::<u64>()
+            .unwrap_or(21_600)
+            .clamp(300, 7 * DAY_SECONDS);
+        let removed = self
+            .pm
+            .prune_idle(Duration::from_secs(peer_cache_idle_sec), &protected_ws_ids)
+            .await;
+        if removed > 0 {
+            log::debug!("Pruned {} idle peers from in-memory cache", removed);
+        }
+
+        let mut punch_reqs = PUNCH_REQS.lock().await;
+        punch_reqs.retain(|entry| entry.tm.elapsed().as_secs() <= DAY_SECONDS);
+        if punch_reqs.len() > MAX_PUNCH_REQS {
+            let drain = punch_reqs.len() - MAX_PUNCH_REQS;
+            punch_reqs.drain(0..drain);
+        }
+    }
+
     #[inline]
     async fn handle_online_request(
         &mut self,
@@ -1313,9 +1572,10 @@ impl RendezvousServer {
 
     #[inline]
     async fn send_to_tcp(&mut self, msg: RendezvousMessage, addr: SocketAddr) {
-        let mut tcp = self.tcp_punch.lock().await.remove(&try_into_v4(addr));
+        let pending = self.tcp_punch.lock().await.remove(&try_into_v4(addr));
         tokio::spawn(async move {
-            Self::send_to_sink(&mut tcp, msg).await;
+            let mut sink = pending.map(|entry| entry.sink);
+            Self::send_to_sink(&mut sink, msg).await;
         });
     }
 
@@ -1332,7 +1592,8 @@ impl RendezvousServer {
         msg: RendezvousMessage,
         addr: SocketAddr,
     ) -> ResultType<()> {
-        let mut sink = self.tcp_punch.lock().await.remove(&try_into_v4(addr));
+        let pending = self.tcp_punch.lock().await.remove(&try_into_v4(addr));
+        let mut sink = pending.map(|entry| entry.sink);
         Self::send_to_sink(&mut sink, msg).await;
         Ok(())
     }
@@ -1345,13 +1606,11 @@ impl RendezvousServer {
         key: &str,
         ws: bool,
     ) -> ResultType<()> {
+        let target_id = ph.id.clone();
         let (msg, to_addr) = self.handle_punch_hole_request(addr, ph, key, ws).await?;
-        if let Some(addr) = to_addr {
-            let mut sink = self.ws_map.lock().await.remove(&try_into_v4(addr));
-            if let Some(s) = sink.as_mut() {
-                s.send(&msg).await;
-            } else {
-                self.tx.send(Data::Msg(msg.into(), addr))?;
+        if let Some(target_addr) = to_addr {
+            if !self.send_to_ws_peer(&target_id, &msg).await {
+                try_queue_data(&self.tx, Data::Msg(msg.into(), target_addr));
             }
         } else {
             self.send_to_tcp_sync(msg, addr).await?;
@@ -1366,14 +1625,18 @@ impl RendezvousServer {
         ph: PunchHoleRequest,
         key: &str,
     ) -> ResultType<()> {
+        let target_id = ph.id.clone();
         let (msg, to_addr) = self.handle_punch_hole_request(addr, ph, key, false).await?;
-        self.tx.send(Data::Msg(
-            msg.into(),
-            match to_addr {
-                Some(addr) => addr,
-                None => addr,
-            },
-        ))?;
+        match to_addr {
+            Some(target_addr) => {
+                if !self.send_to_ws_peer(&target_id, &msg).await {
+                    try_queue_data(&self.tx, Data::Msg(msg.into(), target_addr));
+                }
+            }
+            None => {
+                try_queue_data(&self.tx, Data::Msg(msg.into(), addr));
+            }
+        }
         Ok(())
     }
 
@@ -1486,7 +1749,7 @@ impl RendezvousServer {
             }
             Some("relay-servers" | "rs") => {
                 if let Some(rs) = fds.next() {
-                    self.tx.send(Data::RelayServers0(rs.to_owned())).ok();
+                    try_queue_data(&self.tx, Data::RelayServers0(rs.to_owned()));
                 } else {
                     for ip in self.relay_servers.iter() {
                         let _ = writeln!(res, "{ip}");
@@ -1713,44 +1976,67 @@ impl RendezvousServer {
         key: &str,
         ws: bool,
     ) -> ResultType<()> {
+        let connection_id = NEXT_CONNECTION_ID.fetch_add(1, Ordering::Relaxed);
+        let mut ws_peer_id: Option<String> = None;
         let mut sink;
         if ws {
             use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
             let callback = |req: &Request, response: Response| {
                 let headers = req.headers();
-                // X-Real-IP / X-Forwarded-For are trusted as-is so that the real
-                // client IP is preserved when the WebSocket port runs behind a
-                // reverse proxy (WSS). They are NOT validated: anyone who can reach
-                // this port directly can spoof an arbitrary IP, bypassing IP-based
-                // rate limiting / blocking and corrupting logged IPs. Do not expose
-                // the WebSocket port directly to untrusted networks; only the
-                // reverse proxy, which overwrites these headers, should be able to
-                // connect to it.
-                // https://github.com/rustdesk/rustdesk-server/issues/634
-                let real_ip = headers
-                    .get("X-Real-IP")
-                    .or_else(|| headers.get("X-Forwarded-For"))
-                    .and_then(|header_value| header_value.to_str().ok());
-                if let Some(ip) = real_ip {
-                    if ip.contains('.') {
-                        addr = format!("{ip}:0").parse().unwrap_or(addr);
-                    } else {
-                        addr = format!("[{ip}]:0").parse().unwrap_or(addr);
-                    }
-                }
+                addr = crate::common::forwarded_client_addr(addr, headers);
                 Ok(response)
             };
             let ws_stream = tokio_tungstenite::accept_hdr_async(stream, callback).await?;
             let (a, mut b) = ws_stream.split();
-            sink = Some(Sink::Wss(SafeWsSink {
+            sink = Some(Sink::Wss(Arc::new(Mutex::new(SafeWsSink {
                 sink: a,
                 encrypt: None,
-            }));
-            while let Ok(Some(Ok(msg))) = timeout(30_000, b.next()).await {
-                if let tungstenite::Message::Binary(bytes) = msg {
-                    if !self.handle_tcp(&bytes, &mut sink, addr, key, ws).await {
+            }))));
+            let ws_idle_timeout_ms = get_arg("WS_IDLE_TIMEOUT_MS")
+                .parse::<u64>()
+                .unwrap_or(120_000)
+                .clamp(30_000, 3_600_000);
+            loop {
+                match timeout(ws_idle_timeout_ms, b.next()).await {
+                    Ok(Some(Ok(tungstenite::Message::Binary(bytes)))) => {
+                        if !self
+                            .handle_tcp(
+                                &bytes,
+                                &mut sink,
+                                addr,
+                                key,
+                                ws,
+                                connection_id,
+                                &mut ws_peer_id,
+                            )
+                            .await
+                        {
+                            break;
+                        }
+                    }
+                    Ok(Some(Ok(tungstenite::Message::Ping(payload)))) => {
+                        if let Some(Sink::Wss(ws_sink)) = sink.as_ref() {
+                            let mut ws_sink = ws_sink.lock().await;
+                            if ws_sink
+                                .sink
+                                .send(tungstenite::Message::Pong(payload))
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                    }
+                    Ok(Some(Ok(tungstenite::Message::Close(_)))) | Ok(None) => break,
+                    Ok(Some(Err(err))) => {
+                        log::debug!("WebSocket read from {} failed: {}", addr, err);
                         break;
                     }
+                    Err(_) => {
+                        log::debug!("WebSocket connection {} idle timeout", addr);
+                        break;
+                    }
+                    _ => {}
                 }
             }
         } else {
@@ -1773,13 +2059,25 @@ impl RendezvousServer {
                         }
                     }
                 }
-                if !self.handle_tcp(&bytes, &mut sink, addr, key, ws).await {
+                if !self
+                    .handle_tcp(
+                        &bytes,
+                        &mut sink,
+                        addr,
+                        key,
+                        ws,
+                        connection_id,
+                        &mut ws_peer_id,
+                    )
+                    .await
+                {
                     break;
                 }
             }
         }
-        if sink.is_none() {
-            self.tcp_punch.lock().await.remove(&try_into_v4(addr));
+        self.remove_pending_if_owner(addr, connection_id).await;
+        if let Some(peer_id) = ws_peer_id.as_deref() {
+            self.remove_ws_route_if_owner(peer_id, connection_id).await;
         }
         log::debug!("Tcp connection from {:?} closed", addr);
         Ok(())
@@ -1901,8 +2199,11 @@ async fn check_relay_servers(rs0: Arc<RelayServers>, tx: Sender) {
                 // Use raw TcpStream because FramedStream adds length-delimited framing
                 use hbb_common::tokio::io::AsyncReadExt;
                 use hbb_common::tokio::io::AsyncWriteExt;
-                if let Ok(mut raw) = hbb_common::tokio::net::TcpStream::connect(&host).await {
-                    let _ = raw.write(&[0x00]).await;
+                if let Ok(Ok(mut raw)) =
+                    hbb_common::timeout(2_000, hbb_common::tokio::net::TcpStream::connect(&host))
+                        .await
+                {
+                    let _ = hbb_common::timeout(2_000, raw.write_all(&[0x00])).await;
                     let mut buf = [0u8; 128];
                     if let Ok(Ok(n)) = hbb_common::timeout(2000, raw.read(&mut buf)).await {
                         let text = String::from_utf8_lossy(&buf[..n]);
@@ -1926,9 +2227,9 @@ async fn check_relay_servers(rs0: Arc<RelayServers>, tx: Sender) {
     join_all(futs).await;
     log::debug!("check_relay_servers");
     let rs = std::mem::take(&mut *rs.lock().await);
-    tx.send(Data::RelayServers(rs)).ok();
+    try_queue_data(&tx, Data::RelayServers(rs));
     let loads = std::mem::take(&mut *loads.lock().await);
-    tx.send(Data::RelayLoads(loads)).ok();
+    try_queue_data(&tx, Data::RelayLoads(loads));
 }
 
 // temp solution to solve udp socket failure

@@ -8,7 +8,13 @@ use hbb_common::{
     ResultType,
 };
 use serde_derive::{Deserialize, Serialize};
-use std::{collections::HashMap, collections::HashSet, net::SocketAddr, sync::Arc, time::Instant};
+use std::{
+    collections::HashMap,
+    collections::HashSet,
+    net::SocketAddr,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 type IpBlockMap = HashMap<String, ((u32, Instant), (HashSet<String>, Instant))>;
 type UserStatusMap = HashMap<Vec<u8>, Arc<(Option<Vec<u8>>, bool)>>;
@@ -171,6 +177,39 @@ impl PeerMap {
     #[inline]
     pub(crate) async fn get_in_memory(&self, id: &str) -> Option<LockPeer> {
         self.map.read().await.get(id).cloned()
+    }
+
+    /// Evict only idle cache entries that have no users outside this map.
+    /// Persistent peer data remains in the database and is reloaded on demand.
+    /// Live WebSocket peer IDs are protected by the rendezvous housekeeping pass.
+    pub(crate) async fn prune_idle(&self, idle: Duration, protected: &HashSet<String>) -> usize {
+        let snapshot: Vec<(String, LockPeer)> = self
+            .map
+            .read()
+            .await
+            .iter()
+            .filter(|(id, _)| !protected.contains(*id))
+            .map(|(id, peer)| (id.clone(), peer.clone()))
+            .collect();
+
+        let mut candidates = HashSet::new();
+        for (id, peer) in snapshot {
+            // Expected count here is map + this snapshot. A larger count means
+            // an active operation still holds the peer and it must not be evicted.
+            if Arc::strong_count(&peer) == 2 && peer.read().await.last_reg_time.elapsed() >= idle {
+                candidates.insert(id);
+            }
+        }
+        if candidates.is_empty() {
+            return 0;
+        }
+
+        let mut map = self.map.write().await;
+        let before = map.len();
+        map.retain(|id, peer| {
+            protected.contains(id) || !candidates.contains(id) || Arc::strong_count(peer) > 1
+        });
+        before - map.len()
     }
 
     #[inline]

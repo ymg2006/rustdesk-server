@@ -4,7 +4,9 @@ use hbb_common::{
     anyhow::{Context, Result},
     get_version_number, log, tokio, ResultType,
 };
+use http::HeaderMap;
 use ini::Ini;
+use ipnetwork::IpNetwork;
 use sodiumoxide::crypto::sign;
 use std::{
     io::prelude::*,
@@ -69,6 +71,119 @@ pub async fn accept_or_pending(
         Some(listener) => listener.accept().await,
         None => std::future::pending().await,
     }
+}
+
+/// Return a proxy-aware client address for WebSocket connections.
+///
+/// Proxy headers are honored only when the actual TCP peer is loopback or is
+/// explicitly listed in TRUSTED_PROXY_CIDRS. X-Forwarded-For is parsed as a
+/// comma-separated chain and walked from right to left, skipping trusted proxy
+/// hops. This prevents a client-supplied left-most value from being blindly
+/// trusted when a compliant proxy appends to X-Forwarded-For.
+///
+/// The actual TCP source port is deliberately preserved. For WebSocket
+/// rendezvous traffic this port is a per-connection correlation token; hbbs
+/// forces relay whenever either endpoint is a WebSocket peer, so the port is
+/// never advertised as a usable direct-connect endpoint.
+pub(crate) fn forwarded_client_addr(peer_addr: SocketAddr, headers: &HeaderMap) -> SocketAddr {
+    let peer_ip = normalize_ip(peer_addr.ip());
+    if !is_trusted_proxy(peer_ip) {
+        return SocketAddr::new(peer_ip, peer_addr.port());
+    }
+
+    let mut forwarded = Vec::new();
+    for value in headers.get_all("x-forwarded-for").iter() {
+        let Ok(value) = value.to_str() else {
+            continue;
+        };
+        for token in value.split(',') {
+            if let Some(ip) = parse_forwarded_ip_token(token) {
+                forwarded.push(ip);
+            }
+        }
+    }
+
+    if !forwarded.is_empty() {
+        // The nearest proxy is on the right. Ignore only hops that we explicitly
+        // trust, then select the first untrusted address as the client boundary.
+        if let Some(ip) = forwarded
+            .iter()
+            .rev()
+            .copied()
+            .find(|ip| !is_trusted_proxy(*ip))
+        {
+            return SocketAddr::new(ip, peer_addr.port());
+        }
+        // All supplied hops are trusted. This can happen in an internal proxy
+        // chain; use the original left-most hop rather than the proxy itself.
+        return SocketAddr::new(forwarded[0], peer_addr.port());
+    }
+
+    if let Some(value) = headers
+        .get("x-real-ip")
+        .and_then(|value| value.to_str().ok())
+    {
+        if let Some(ip) = parse_forwarded_ip_token(value) {
+            return SocketAddr::new(ip, peer_addr.port());
+        }
+    }
+
+    SocketAddr::new(peer_ip, peer_addr.port())
+}
+
+fn parse_forwarded_ip_token(value: &str) -> Option<IpAddr> {
+    let mut value = value.trim().trim_matches('"').trim();
+    if value
+        .get(..4)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("for="))
+    {
+        value = value[4..].trim().trim_matches('"').trim();
+    }
+    if value.is_empty() || value.eq_ignore_ascii_case("unknown") {
+        return None;
+    }
+
+    if let Ok(addr) = value.parse::<SocketAddr>() {
+        return Some(normalize_ip(addr.ip()));
+    }
+    if let Ok(ip) = value.parse::<IpAddr>() {
+        return Some(normalize_ip(ip));
+    }
+    if value.starts_with('[') && value.ends_with(']') {
+        return value[1..value.len() - 1]
+            .parse::<IpAddr>()
+            .ok()
+            .map(normalize_ip);
+    }
+    None
+}
+
+fn normalize_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(ip) => ip.to_ipv4().map(IpAddr::V4).unwrap_or(IpAddr::V6(ip)),
+        ip => ip,
+    }
+}
+
+fn is_trusted_proxy(ip: IpAddr) -> bool {
+    let ip = normalize_ip(ip);
+    if ip.is_loopback() {
+        return true;
+    }
+
+    get_arg("TRUSTED_PROXY_CIDRS")
+        .split(',')
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+        .any(|entry| {
+            if let Ok(network) = entry.parse::<IpNetwork>() {
+                network.contains(ip)
+            } else if let Ok(exact) = entry.parse::<IpAddr>() {
+                normalize_ip(exact) == ip
+            } else {
+                false
+            }
+        })
 }
 
 #[allow(dead_code)]
@@ -351,6 +466,28 @@ mod tests {
             Some(IpAddr::V6(Ipv6Addr::LOCALHOST))
         );
         assert!(parse_bind_address("not-an-ip").is_err());
+    }
+
+    #[test]
+    fn parses_forwarded_ip_tokens_safely() {
+        assert_eq!(
+            parse_forwarded_ip_token("185.10.20.30"),
+            Some("185.10.20.30".parse().unwrap())
+        );
+        assert_eq!(
+            parse_forwarded_ip_token(" 192.168.10.11 "),
+            Some("192.168.10.11".parse().unwrap())
+        );
+        assert_eq!(
+            parse_forwarded_ip_token("[2001:db8::10]:443"),
+            Some("2001:db8::10".parse().unwrap())
+        );
+        assert_eq!(
+            parse_forwarded_ip_token("[2001:db8::20]"),
+            Some("2001:db8::20".parse().unwrap())
+        );
+        assert_eq!(parse_forwarded_ip_token("unknown"), None);
+        assert_eq!(parse_forwarded_ip_token("not-an-ip"), None);
     }
 
     #[hbb_common::tokio::test]
