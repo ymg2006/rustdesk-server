@@ -500,8 +500,16 @@ async fn make_pair(
         };
         let ws_stream = tokio_tungstenite::accept_hdr_async(stream, callback).await?;
         make_pair_(ws_stream, addr, key, limiter, guard).await;
-    } else {
-        make_pair_(FramedStream::from(stream, addr), addr, key, limiter, guard).await;
+      } else {
+        addr = crate::common::normalize_socket_addr(addr);
+        make_pair_(
+            FramedStream::from(stream, addr),
+            addr,
+            key,
+            limiter,
+            guard,
+        )
+        .await;
     }
     Ok(())
 }

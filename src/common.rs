@@ -73,6 +73,13 @@ pub async fn accept_or_pending(
     }
 }
 
+pub(crate) fn normalize_socket_addr(addr: SocketAddr) -> SocketAddr {
+  SocketAddr::new(
+      normalize_ip(addr.ip()),
+      addr.port(),
+  )
+}
+
 /// Return a proxy-aware client address for WebSocket connections.
 ///
 /// Proxy headers are honored only when the actual TCP peer is loopback or is
