@@ -74,10 +74,7 @@ pub async fn accept_or_pending(
 }
 
 pub(crate) fn normalize_socket_addr(addr: SocketAddr) -> SocketAddr {
-  SocketAddr::new(
-      normalize_ip(addr.ip()),
-      addr.port(),
-  )
+    SocketAddr::new(normalize_ip(addr.ip()), addr.port())
 }
 
 /// Return a proxy-aware client address for WebSocket connections.
@@ -473,6 +470,16 @@ mod tests {
             Some(IpAddr::V6(Ipv6Addr::LOCALHOST))
         );
         assert!(parse_bind_address("not-an-ip").is_err());
+    }
+
+    #[test]
+    fn normalizes_ipv4_mapped_socket_addresses() {
+        let mapped: SocketAddr = "[::ffff:84.47.208.87]:34037".parse().unwrap();
+
+        assert_eq!(
+            normalize_socket_addr(mapped),
+            "84.47.208.87:34037".parse().unwrap()
+        );
     }
 
     #[test]

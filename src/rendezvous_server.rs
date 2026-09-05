@@ -1287,18 +1287,18 @@ impl RendezvousServer {
         // because punch hole won't work if in the same intranet,
         // all routers will drop such self-connections.
         if let Some(peer) = self.pm.get(&id).await {
-            let (elapsed, peer_addr) = {
+            let (registration_age_ms, peer_addr) = {
                 let r = peer.read().await;
                 (r.last_reg_time.elapsed().as_millis() as i64, r.socket_addr)
             };
             log::info!(
-                "PunchHoleRequest for id={} forwarding to peer_addr={} (elapsed={}ms)",
+                "PunchHoleRequest for id={} forwarding to peer_addr={} (registration_age={}ms)",
                 id,
-                peer_addr,
-                elapsed
+                crate::common::normalize_socket_addr(peer_addr),
+                registration_age_ms
             );
             let target_ws = self.has_live_ws_route(&id).await;
-            if elapsed >= REG_TIMEOUT && !target_ws {
+            if registration_age_ms >= REG_TIMEOUT && !target_ws {
                 let mut msg_out = RendezvousMessage::new();
                 msg_out.set_punch_hole_response(PunchHoleResponse {
                     failure: punch_hole_response::Failure::OFFLINE.into(),
