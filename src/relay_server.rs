@@ -636,7 +636,13 @@ async fn relay(
     let ip = addr.ip().to_string();
     // The dual-stack listener reports an IPv4 client as ::ffff:a.b.c.d; lists may hold either form.
     let unmapped = hbb_common::try_into_v4(addr).ip().to_string();
-    let listed = |list: &HashSet<String>| list.contains(&ip) || list.contains(&unmapped);
+    let mapped = match hbb_common::try_into_v4(addr).ip() {
+        IpAddr::V4(ip) => ip.to_ipv6_mapped().to_string(),
+        IpAddr::V6(ip) => ip.to_string(),
+    };
+    let listed = |list: &HashSet<String>| {
+        list.contains(&ip) || list.contains(&unmapped) || list.contains(&mapped)
+    };
     let mut tm = std::time::Instant::now();
     let mut elapsed = 0;
     let mut total = 0;
@@ -793,6 +799,7 @@ mod tests {
         for (entry, client, cut_off) in [
             ("192.0.2.55", "[::ffff:192.0.2.55]:1", true),
             ("::ffff:192.0.2.55", "[::ffff:192.0.2.55]:1", true),
+            ("::ffff:192.0.2.55", "192.0.2.55:1", true),
             ("192.0.2.55", "[::ffff:192.0.2.56]:1", false),
         ] {
             BLOCKLIST.write().await.insert(entry.to_owned());
@@ -837,7 +844,7 @@ mod tests {
                 .unwrap();
             let (stream, _) = listener.accept().await.unwrap();
             let addr = "[::ffff:192.0.2.57]:1".parse().unwrap();
-            handle_connection(stream, addr, &Limiter::new(1_000_000.), "", false).await;
+            handle_connection(stream, addr, &Limiter::new(1_000_000.), "", false, ActiveConnectionGuard::new()).await;
             BLOCKLIST.write().await.remove(entry);
             let read = timeout(1_000, client.read(&mut [0; 1])).await;
             assert!(

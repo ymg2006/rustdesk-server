@@ -4,7 +4,7 @@ use hbb_common::{
     anyhow::{Context, Result},
     get_version_number, log, tokio, ResultType,
 };
-use http::HeaderMap;
+use tungstenite::http::HeaderMap;
 use ini::Ini;
 use ipnetwork::IpNetwork;
 use sodiumoxide::crypto::sign;
