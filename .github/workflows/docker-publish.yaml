@@ -55,7 +55,7 @@ jobs:
         uses: actions-rs/cargo@v1
         with:
           command: build
-          args: --release --all-features --target=${{ matrix.job.target }}
+          args: --locked --release --all-features --target=${{ matrix.job.target }}
           use-cross: true
 
       - name: Prepare docker context
@@ -64,17 +64,22 @@ jobs:
           cp target/${{ matrix.job.target }}/release/hbbs docker/ctx-hbbs/hbbs
           cp target/${{ matrix.job.target }}/release/hbbr docker/ctx-hbbr/hbbr
           chmod +x docker/ctx-hbbs/hbbs docker/ctx-hbbr/hbbr
+          cp /etc/ssl/certs/ca-certificates.crt docker/ctx-hbbs/
+          cp /etc/ssl/certs/ca-certificates.crt docker/ctx-hbbr/
 
           cat > docker/ctx-hbbs/Dockerfile <<'EOF'
           FROM scratch
+          COPY ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
           COPY hbbs /usr/local/bin/hbbs
           ENV TZ=Asia/Shanghai
           EXPOSE 21115 21116 21118
+          EXPOSE 21116/udp
           ENTRYPOINT ["/usr/local/bin/hbbs"]
           EOF
 
           cat > docker/ctx-hbbr/Dockerfile <<'EOF'
           FROM scratch
+          COPY ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
           COPY hbbr /usr/local/bin/hbbr
           ENV TZ=Asia/Shanghai
           EXPOSE 21117 21119
@@ -141,12 +146,13 @@ jobs:
 
             ```
             # hbbs
+            RUSTDESK_API_JWT_KEY=<API-JWT-signing-secret> \
             RD_API_SERVER=https://<api-server> \
             RD_NODE_KEY=<KEY> \
             RD_NODE_SECRET=<节点密钥> \
             RD_NODE_ADDR=<公网IP>:21116 \
             RD_NODE_REGION=GX \
-            ./hbbs -r "relay1:21117,relay2:21117" --must-login Y
+            ./hbbs -k <KEY> -r "relay1:21117,relay2:21117" --must-login Y
 
             # hbbr（-k 必须与 hbbs 相同）
             RD_API_SERVER=https://<api-server> \
@@ -245,6 +251,8 @@ jobs:
             | 变量 | 说明 |
             |---|---|
             | `RD_API_SERVER` | api-server 地址（同机部署用 https://127.0.0.1:21120，公网地址无 NAT 回环） |
+            | `RD_API_CA_CERT` | Optional PEM private CA; HTTPS certificates are verified by default |
+            | `RD_API_INSECURE_TLS` | Explicit legacy opt-in to unverified HTTPS (`true`); default `false` |
             | `RD_NODE_KEY` | 与 `-k` 相同的 RustDesk key |
             | `RD_NODE_SECRET` | 节点接入密钥（服务端启用后必填） |
             | `RD_NODE_ADDR` | 对外地址 `公网IP:端口` |
@@ -280,7 +288,7 @@ jobs:
         run: git describe --tags --long --match '[0-9]*' --match 'v[0-9]*' || echo "(无 tag，将回落到 Cargo.toml 的 version)"
 
       - name: Build hbbs / hbbr (Windows)
-        run: cargo build --release --target x86_64-pc-windows-msvc --bin hbbs --bin hbbr
+        run: cargo build --locked --release --target x86_64-pc-windows-msvc --bin hbbs --bin hbbr
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v4

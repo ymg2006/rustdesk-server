@@ -7,6 +7,9 @@ debian/debhelper-build-stamp
 .DS_Store
 .vscode
 src/version.rs
+.node_secret
+.node_secret.*
+tests/**/__pycache__/
 db_v2.sqlite3
 test.*
 .idea

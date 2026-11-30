@@ -74,7 +74,7 @@ fn validate_keypair(pk: &str, sk: &str) -> ResultType<()> {
 
 fn doctor_tcp(address: std::net::IpAddr, port: &str, desc: &str) {
     let start = std::time::Instant::now();
-    let conn = format!("{address}:{port}");
+    let conn = if address.is_ipv6() { format!("[{address}]:{port}") } else { format!("{address}:{port}") };
     if let Ok(_stream) = TcpStream::connect(conn.as_str()) {
         let elapsed = std::time::Instant::now().duration_since(start);
         println!(
@@ -95,15 +95,15 @@ fn doctor_ip(server_ip_address: std::net::IpAddr, server_address: Option<&str>) 
 
     // reverse dns lookup
     // TODO: (check) doesn't seem to do reverse lookup on OSX...
-    let reverse = lookup_addr(&server_ip_address).unwrap();
-    if let Some(server_address) = server_address {
-        if reverse == server_address {
-            println!("Reverse DNS lookup: '{reverse}' MATCHES server address");
-        } else {
-            println!(
-                "Reverse DNS lookup: '{reverse}' DOESN'T MATCH server address '{server_address}'"
-            );
-        }
+    match lookup_addr(&server_ip_address) {
+        Ok(reverse) => if let Some(server_address) = server_address {
+            if reverse == server_address {
+                println!("Reverse DNS lookup: '{reverse}' MATCHES server address");
+            } else {
+                println!("Reverse DNS lookup: '{reverse}' DOESN'T MATCH server address '{server_address}'");
+            }
+        },
+        Err(error) => println!("Reverse DNS lookup failed: {error}"),
     }
 
     // TODO: ICMP ping?
@@ -129,13 +129,38 @@ fn doctor(server_address_unclean: &str) {
         doctor_ip(server_ipaddr, None);
     } else {
         // the passed string is not an ip address
-        let ips: Vec<std::net::IpAddr> = lookup_host(server_address).unwrap();
+        let ips = match lookup_host(server_address) {
+            Ok(ips) => ips,
+            Err(error) => {
+                println!("Failed to resolve server address: {error}");
+                process::exit(1);
+            }
+        };
         println!("Found {} IP addresses: ", ips.len());
 
         ips.iter().for_each(|ip| println!(" - {ip}"));
 
         ips.iter()
             .for_each(|ip| doctor_ip(*ip, Some(server_address)));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn key_validation_covers_valid_mismatched_malformed_and_wrong_length_inputs() {
+        let (public, secret) = sign::gen_keypair();
+        let public = base64::encode(public);
+        let secret = base64::encode(secret);
+        assert!(validate_keypair(&public, &secret).is_ok());
+        let (other, _) = sign::gen_keypair();
+        assert!(validate_keypair(&base64::encode(other), &secret).is_err());
+        for invalid in ["not-base64!".to_owned(), base64::encode(b"too short")] {
+            assert!(validate_keypair(&invalid, &secret).is_err());
+            assert!(validate_keypair(&public, &invalid).is_err());
+        }
     }
 }
 

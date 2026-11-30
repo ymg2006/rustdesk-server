@@ -75,6 +75,11 @@ pub(crate) struct PeerMap {
 }
 
 impl PeerMap {
+    #[cfg(test)]
+    pub(crate) fn with_database(db: database::Database) -> Self {
+        Self { map: Default::default(), db }
+    }
+
     pub(crate) async fn new() -> ResultType<Self> {
         let db = get_arg_opt("DB_URL").unwrap_or_else(|| {
             let mut db = "db_v2.sqlite3".to_owned();

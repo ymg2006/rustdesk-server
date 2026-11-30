@@ -311,8 +311,14 @@ fn persist_secret(cache_path: &mut std::path::PathBuf, secret: &str) -> bool {
 /// **不阻塞调用方**：公网地址探测（最多 5s）在 run() 的后台线程里做，
 /// 历史上它在启动主线程上跑，最坏拖慢服务启动 5 秒。
 pub fn start(kind: &'static str) {
+    let port = if kind == "hbbr" { 21117 } else { 21116 };
+    start_with_port(kind, port);
+}
+
+/// Uses the effective listening port when auto-detecting the node's advertised addresses.
+pub fn start_with_port(kind: &'static str, default_port: u16) {
     STARTED.call_once(|| {
-        let api = env_or("RD_API_SERVER", "");
+        let api = env_or("RD_API_SERVER", "").trim_end_matches('/').to_owned();
         if api.is_empty() {
             log::info!("[node-agent] 未配置 RD_API_SERVER，节点上报功能未启用");
             return;
@@ -325,8 +331,6 @@ pub fn start(kind: &'static str) {
         let region = env_or("RD_NODE_REGION", "");
         let name = env_or("RD_NODE_NAME", "");
         let pull_relays = env_flag("RD_RELAY_PULL", kind == "hbbs");
-        // hbbr 的 -p 参数实际监听 port+1（见 hbbr.rs），对外中继端口仍是 21117
-        let default_port: u16 = if kind == "hbbr" { 21117 } else { 21116 };
         log::info!(
             "[node-agent] 启动: kind={} addr={} api={} region={} pull_relays={} node_secret={}",
             kind,
@@ -373,7 +377,12 @@ fn parse_node_addr(raw: &str, default_port: u16) -> Option<(String, Ipv4Addr)> {
         format!("{}:{}", raw, default_port)
     };
     match with_port.parse::<SocketAddr>() {
-        Ok(SocketAddr::V4(v4)) => Some((with_port, *v4.ip())),
+        Ok(SocketAddr::V4(v4)) => {
+            if v4.port() == 0 {
+                return None;
+            }
+            Some((with_port, *v4.ip()))
+        }
         Ok(SocketAddr::V6(_)) => {
             log::warn!("[node-agent] 只支持 IPv4 对外地址，已忽略 {:?}", raw);
             None
@@ -399,6 +408,7 @@ fn is_forbidden_public_ip(ip: Ipv4Addr) -> bool {
         || ip.is_link_local()
         || ip.is_broadcast()
         || ip.is_multicast()
+        || o[0] >= 240
         || o[0] == 0
         || o[0] == 10
         || (o[0] == 172 && (16..=31).contains(&o[1]))
@@ -602,6 +612,8 @@ fn detect_public_addr(port: u16) -> Option<String> {
         .get(&url)
         .send()
         .ok()?
+        .error_for_status()
+        .ok()?
         .text()
         .ok()?
         .trim()
@@ -624,12 +636,32 @@ fn detect_public_addr(port: u16) -> Option<String> {
 }
 
 fn build_client() -> Option<reqwest::blocking::Client> {
+    let insecure = env_flag("RD_API_INSECURE_TLS", false);
+    let mut builder = client_builder(insecure);
+    if let Some(path) = env_get("RD_API_CA_CERT") {
+        let pem = std::fs::read(path).ok()?;
+        builder = builder.add_root_certificate(reqwest::Certificate::from_pem(&pem).ok()?);
+    }
+    builder.build().ok()
+}
+
+fn client_builder(insecure: bool) -> reqwest::blocking::ClientBuilder {
     reqwest::blocking::Client::builder()
-        // api-server 多用自签名证书（IP:端口），与客户端行为保持一致
-        .danger_accept_invalid_certs(true)
+        .danger_accept_invalid_certs(insecure)
+        // Custom authentication headers must never be forwarded to a redirect target.
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(6))
-        .build()
-        .ok()
+}
+
+fn successful_json(resp: reqwest::blocking::Response) -> Option<serde_json::Value> {
+    if !resp.status().is_success() {
+        return None;
+    }
+    let body: serde_json::Value = resp.json().ok()?;
+    if body.get("code").is_some_and(|code| code.as_i64() != Some(0)) {
+        return None;
+    }
+    Some(body)
 }
 
 /// 给节点接口请求统一加鉴权头：rustdesk key + 节点专用密钥。
@@ -660,11 +692,12 @@ fn post_json(
     let req = with_auth(client.post(url).json(body), key, secret);
     match req.send() {
         Ok(resp) => {
-            let ok = resp.status().is_success();
-            if !ok {
-                log::warn!("[node-agent] POST {} 返回 {}", url, resp.status());
+            let status = resp.status();
+            if !status.is_success() {
+                log::warn!("[node-agent] POST {} 返回 {}", url, status);
+                return false;
             }
-            ok
+            status == reqwest::StatusCode::NO_CONTENT || successful_json(resp).is_some()
         }
         Err(e) => {
             log::warn!("[node-agent] POST {} 失败: {}", url, e);
@@ -683,7 +716,7 @@ fn cfg_u64(cfg: &serde_json::Value, key: &str) -> Option<u64> {
     }
     v.as_u64().or_else(|| {
         v.as_f64().and_then(|f| {
-            if f.is_finite() && f >= 0.0 {
+            if f.is_finite() && f >= 0.0 && f.fract() == 0.0 && f < u64::MAX as f64 {
                 Some(f as u64)
             } else {
                 log::warn!("[node-agent] 配置项 {}={} 非法（应为非负数），已忽略", key, f);
@@ -959,24 +992,13 @@ fn pull_and_apply_secret(
         log::warn!("[node-agent] 拉取节点密钥返回 {}", status);
         return SecretFetch::Failed;
     }
-    let body: serde_json::Value = match resp.json() {
-        Ok(v) => v,
-        Err(e) => {
-            log::warn!("[node-agent] 节点密钥响应解析失败: {}", e);
+    let body = match successful_json(resp) {
+        Some(v) => v,
+        None => {
+            log::warn!("[node-agent] 节点密钥请求失败，保留本地密钥");
             return SecretFetch::Failed;
         }
     };
-    // 全站响应格式 {code, message, data}；code != 0 视为业务失败
-    if let Some(code) = body["code"].as_i64() {
-        if code != 0 {
-            log::warn!(
-                "[node-agent] 拉取节点密钥业务失败: code={} msg={}",
-                code,
-                body["message"].as_str().unwrap_or("")
-            );
-            return SecretFetch::Failed;
-        }
-    }
     let Some(secret) = body["data"]["secret"].as_str().map(str::trim) else {
         log::warn!("[node-agent] 节点密钥响应缺少 data.secret，已忽略");
         return SecretFetch::Failed;
@@ -1018,10 +1040,10 @@ fn pull_and_apply_relays(client: &reqwest::blocking::Client, api: &str, key: &st
             return;
         }
     };
-    let v: serde_json::Value = match resp.json() {
-        Ok(v) => v,
-        Err(e) => {
-            log::warn!("[node-agent] 中继列表解析失败: {}", e);
+    let v = match successful_json(resp) {
+        Some(v) => v,
+        None => {
+            log::warn!("[node-agent] 中继列表请求失败，保留现有配置");
             return;
         }
     };
@@ -1061,6 +1083,7 @@ fn pull_and_apply_relays(client: &reqwest::blocking::Client, api: &str, key: &st
     let addrs: Vec<String> = list
         .iter()
         .filter_map(|x| x["addr"].as_str())
+        .map(str::trim)
         .filter(|a| !a.is_empty())
         .filter(|a| seen.insert(a.to_string()))
         .map(|a| a.to_string())
@@ -1118,15 +1141,14 @@ fn pull_and_apply_config(
             return;
         }
     };
-    let v: serde_json::Value = match resp.json() {
-        Ok(v) => v,
-        Err(_) => return,
+    let v = match successful_json(resp) {
+        Some(v) => v,
+        None => return,
     };
-    let cfg_str = v["data"]["config"].as_str().unwrap_or("");
-    if cfg_str.trim().is_empty() {
+    let Some(cfg_str) = v["data"]["config"].as_str() else {
         return;
-    }
-    let cfg: serde_json::Value = match serde_json::from_str(cfg_str) {
+    };
+    let cfg: serde_json::Value = match serde_json::from_str(if cfg_str.trim().is_empty() { "{}" } else { cfg_str }) {
         Ok(c) => c,
         Err(e) => {
             log::warn!("[node-agent] 节点配置 JSON 非法: {}", e);
@@ -1134,13 +1156,16 @@ fn pull_and_apply_config(
         }
     };
 
+    if !cfg.is_object() {
+        return;
+    }
     // 1) 中继列表（hbbs 热更新）
     // 平台配置里没有 relay_servers（或为空）时，交回调度列表控制
     let has_platform_relays = cfg["relay_servers"]
         .as_array()
         .map(|a| {
             a.iter()
-                .any(|x| x.as_str().map(|s| !s.is_empty()).unwrap_or(false))
+                .any(|x| x.as_str().map(|s| !s.trim().is_empty()).unwrap_or(false))
         })
         .unwrap_or(false);
     if !has_platform_relays {
@@ -1154,16 +1179,16 @@ fn pull_and_apply_config(
     if let Some(list) = cfg["relay_servers"].as_array() {
         let addrs: Vec<String> = list
             .iter()
-            .filter_map(|x| x.as_str().map(|s| s.to_string()))
+            .filter_map(|x| x.as_str().map(|s| s.trim().to_string()))
             .filter(|s| !s.is_empty())
             .collect();
         if !addrs.is_empty() {
-            // 平台接管：记录并应用，此后调度列表不再覆盖
-            if let Ok(mut g) = PLATFORM_RELAYS.lock() {
-                *g = Some(addrs.clone());
-            }
             if let Some(f) = RELAY_APPLY.get() {
                 if f(addrs.clone()) {
+                    // Claim precedence only after the running server accepted the update.
+                    if let Ok(mut g) = PLATFORM_RELAYS.lock() {
+                        *g = Some(addrs.clone());
+                    }
                     log::info!(
                         "[node-agent] 已按平台下发更新中继列表（平台优先，调度不再覆盖）: {:?}",
                         addrs
@@ -1251,9 +1276,8 @@ type BwBytes = (u64, u64);
 
 /// 上一次采样的基准值。
 struct MetricsBase {
-    at: std::time::Instant,
-    cpu: Option<CpuTimes>,
-    bw: Option<BwBytes>,
+    cpu: Option<(Instant, CpuTimes)>,
+    bw: Option<(Instant, BwBytes)>,
 }
 
 static METRICS_PREV: once_cell::sync::Lazy<std::sync::Mutex<Option<MetricsBase>>> =
@@ -1273,11 +1297,14 @@ pub fn sample_metrics() -> NodeMetrics {
         Ok(g) => g,
         Err(_) => return out,
     };
-    if let Some(prev) = guard.as_ref() {
-        let dt = now.duration_since(prev.at).as_secs_f64();
-        if dt > 0.5 {
-            // CPU：busy / total，busy = total - idle
-            if let (Some((total, idle)), Some((prev_total, prev_idle))) = (cpu, prev.cpu) {
+    update_metrics(&mut guard, now, cpu, bw, &mut out);
+    out
+}
+
+fn update_metrics(previous: &mut Option<MetricsBase>, now: Instant, cpu: Option<CpuTimes>, bw: Option<BwBytes>, out: &mut NodeMetrics) {
+    if let Some(prev) = previous.as_ref() {
+        if let (Some((total, idle)), Some((at, (prev_total, prev_idle)))) = (cpu, prev.cpu) {
+            if now.duration_since(at).as_secs_f64() > 0.5 {
                 let d_total = total.saturating_sub(prev_total);
                 let d_idle = idle.saturating_sub(prev_idle);
                 if d_total > 0 {
@@ -1287,8 +1314,10 @@ pub fn sample_metrics() -> NodeMetrics {
                         .clamp(0.0, 100.0) as u64;
                 }
             }
-            // 带宽：字节差 * 8 / 秒 → bit/s
-            if let (Some((cur_in, cur_out)), Some((prev_in, prev_out))) = (bw, prev.bw) {
+        }
+        if let (Some((cur_in, cur_out)), Some((at, (prev_in, prev_out)))) = (bw, prev.bw) {
+            let dt = now.duration_since(at).as_secs_f64();
+            if dt > 0.5 {
                 out.bw_in = ((cur_in.saturating_sub(prev_in) as f64) * 8.0 / dt) as u64;
                 out.bw_out = ((cur_out.saturating_sub(prev_out) as f64) * 8.0 / dt) as u64;
             }
@@ -1296,15 +1325,13 @@ pub fn sample_metrics() -> NodeMetrics {
     }
     // 本轮采集失败的项沿用上一轮基准（下次成功时跨更长时间求差，仍是平均值），
     // 避免一次读取失败把基线清零、下一轮又白采样一次。
-    let prev = guard.as_ref();
-    let next_cpu = cpu.or_else(|| prev.and_then(|p| p.cpu));
-    let next_bw = bw.or_else(|| prev.and_then(|p| p.bw));
-    *guard = Some(MetricsBase {
-        at: now,
+    let prev = previous.as_ref();
+    let next_cpu = cpu.map(|value| (now, value)).or_else(|| prev.and_then(|p| p.cpu));
+    let next_bw = bw.map(|value| (now, value)).or_else(|| prev.and_then(|p| p.bw));
+    *previous = Some(MetricsBase {
         cpu: next_cpu,
         bw: next_bw,
     });
-    out
 }
 
 /// 读 /proc/stat 第一行，返回 (总时间, 空闲时间)，单位 jiffies。
@@ -1320,7 +1347,8 @@ fn read_cpu_times() -> Option<(u64, u64)> {
     if vals.len() < 4 {
         return None;
     }
-    let total: u64 = vals.iter().sum();
+    // guest and guest_nice are already included in user and nice.
+    let total: u64 = vals.iter().take(8).sum();
     // 第 4 项是 idle，第 5 项是 iowait；两者都算"空闲"
     let idle = vals[3] + vals.get(4).copied().unwrap_or(0);
     Some((total, idle))
@@ -1511,10 +1539,14 @@ mod tests {
     use super::*;
 
     fn serve_response(status: &str, body: &str) -> (String, std::thread::JoinHandle<String>) {
+        serve_response_with_headers(status, body, "")
+    }
+
+    fn serve_response_with_headers(status: &str, body: &str, headers: &str) -> (String, std::thread::JoinHandle<String>) {
         use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
-        let response = format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+        let response = format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n{headers}\r\n{body}", body.len());
         let thread = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
             stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
@@ -1525,10 +1557,221 @@ mod tests {
                 request.push(byte[0]);
                 assert!(request.len() < 8192);
             }
+            let header = String::from_utf8_lossy(&request).to_ascii_lowercase();
+            let len = header.lines().find_map(|line| line.strip_prefix("content-length:").and_then(|v| v.trim().parse::<usize>().ok())).unwrap_or(0);
+            let mut body = vec![0; len];
+            stream.read_exact(&mut body).unwrap();
+            request.extend(body);
             stream.write_all(response.as_bytes()).unwrap();
             String::from_utf8(request).unwrap()
         });
         (url, thread)
+    }
+
+    #[test]
+    fn public_ip_detection_and_fallbacks_use_only_the_configured_local_probe() {
+        struct RestoreProbe(Option<std::ffi::OsString>);
+        impl Drop for RestoreProbe {
+            fn drop(&mut self) {
+                if let Some(value) = self.0.as_ref() {
+                    std::env::set_var("RD_PUBLIC_IP_URL", value);
+                } else {
+                    std::env::remove_var("RD_PUBLIC_IP_URL");
+                }
+            }
+        }
+        let _restore = RestoreProbe(std::env::var_os("RD_PUBLIC_IP_URL"));
+        for (status, body, expected) in [("200 OK", " 1.1.1.1\n", Some("1.1.1.1:24000")),
+            ("200 OK", "", None), ("200 OK", "not an ip", None), ("200 OK", "::1", None),
+            ("200 OK", "10.1.2.3", None), ("200 OK", "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", None),
+            ("500 Internal Server Error", "8.8.8.8", None)] {
+            let (url, response) = serve_response(status, body);
+            std::env::set_var("RD_PUBLIC_IP_URL", url);
+            assert_eq!(detect_public_addr(24000).as_deref(), expected);
+            response.join().unwrap();
+        }
+        assert_eq!(resolve_node_addr("8.8.8.8", "", 24000).as_deref(), Some("8.8.8.8:24000"));
+        for (explicit, lan, expected) in [("10.1.2.3", "10.20.30.40", Some("10.20.30.40:24000")),
+            ("bad-address", "127.0.0.1", None), ("", "0.0.0.0", None), ("", "bad-address", None), ("", "", None)] {
+            let (url, response) = serve_response("200 OK", "invalid-ip");
+            std::env::set_var("RD_PUBLIC_IP_URL", url);
+            assert_eq!(resolve_node_addr(explicit, lan, 24000).as_deref(), expected);
+            response.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn automatic_lan_candidates_are_private_bounded_and_use_the_configured_port() {
+        assert!(detect_egress_ip("").is_none());
+        assert!(detect_egress_ip("http://127.0.0.1:21120").is_none());
+        assert!(detect_egress_ip("https://localhost").is_none());
+        let candidates = detect_lan_addrs("http://127.0.0.1:21120", 24000);
+        assert!(candidates.len() <= LAN_ADDR_MAX);
+        for candidate in candidates {
+            let (address, ip) = parse_node_addr(&candidate, 24000).unwrap();
+            assert!(is_usable_lan_ip(ip));
+            assert!(address.ends_with(":24000"));
+        }
+        let mut candidates = Vec::new();
+        push_lan_addr(&mut candidates, Ipv4Addr::LOCALHOST, 24000);
+        assert!(candidates.is_empty());
+        for index in 1..=8 {
+            push_lan_addr(&mut candidates, Ipv4Addr::new(10, 1, 2, index), 24000);
+            push_lan_addr(&mut candidates, Ipv4Addr::new(10, 1, 2, index), 24000);
+        }
+        assert_eq!(candidates.len(), LAN_ADDR_MAX);
+    }
+
+    #[test]
+    fn node_addresses_keep_explicit_ports_and_reject_unusable_endpoints() {
+        assert_eq!(parse_node_addr(" 8.8.8.8 ", 24000), Some(("8.8.8.8:24000".into(), Ipv4Addr::new(8, 8, 8, 8))));
+        assert_eq!(parse_node_addr("8.8.8.8:24001", 24000).unwrap().0, "8.8.8.8:24001");
+        for invalid in ["", "hostname:24000", "[::1]:24000", "8.8.8.8:65536", "8.8.8.8:0"] {
+            assert!(parse_node_addr(invalid, 24000).is_none(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn public_address_filters_cover_network_boundaries() {
+        for blocked in ["0.1.2.3", "10.0.0.1", "127.0.0.1", "169.254.1.1", "172.16.0.1", "172.31.255.255",
+            "192.168.1.1", "100.64.0.1", "100.127.255.255", "198.18.0.1", "198.19.255.255", "224.0.0.1", "240.0.0.1", "255.255.255.255"] {
+            assert!(is_forbidden_public_ip(blocked.parse().unwrap()), "{blocked}");
+        }
+        for allowed in ["8.8.8.8", "1.1.1.1", "172.15.255.255", "172.32.0.1", "100.63.255.255", "100.128.0.1"] {
+            assert!(!is_forbidden_public_ip(allowed.parse().unwrap()), "{allowed}");
+        }
+    }
+
+    #[test]
+    fn secret_cache_replacement_is_private_and_retains_valid_content_after_failed_write() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join(".node_secret");
+        assert!(save_secret_atomic(&path, "initial-test-secret"));
+        assert!(save_secret_atomic(&path, "rotated-test-secret"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap().trim(), "rotated-test-secret");
+        assert!(!save_secret_atomic(&path.join("invalid-child"), "must-not-replace-parent"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap().trim(), "rotated-test-secret");
+        #[cfg(unix)] {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        assert!(is_plausible_secret("valid-test-secret"));
+        for invalid in ["".to_owned(), "spaces are forbidden".to_owned(), "newline\n".to_owned(), "x".repeat(257)] {
+            assert!(!is_plausible_secret(&invalid));
+        }
+        assert!(is_plausible_secret(&"x".repeat(256)));
+    }
+
+    #[test]
+    fn remote_threshold_units_and_invalid_config_values_are_explicit() {
+        for (input, expected) in [(0.0, 0), (0.25, 25), (1.0, 100), (66.0, 66), (100.0, 100)] {
+            assert_eq!(normalize_threshold(input), Some(expected));
+        }
+        for invalid in [-1.0, 101.0, f64::INFINITY, f64::NAN] {
+            assert_eq!(normalize_threshold(invalid), None);
+        }
+        let cfg = serde_json::json!({"string": "32", "bool": true, "object": {}, "float": 0.25});
+        for key in ["missing", "string", "bool", "object"] {
+            assert_eq!(cfg_u64(&cfg, key), None);
+            assert_eq!(cfg_f64(&cfg, key), None);
+        }
+        assert_eq!(cfg_f64(&cfg, "float"), Some(0.25));
+    }
+
+    #[test]
+    fn registration_and_heartbeat_reject_business_and_http_failures() {
+        let client = client_builder(false).no_proxy().build().unwrap();
+        for (status, body, accepted) in [
+            ("200 OK", r#"{"code":0,"data":{}}"#, true),
+            ("200 OK", r#"{"code":1,"message":"node not registered"}"#, false),
+            ("200 OK", r#"{"code":"invalid"}"#, false),
+            ("401 Unauthorized", r#"{"code":0}"#, false),
+            ("500 Internal Server Error", r#"{"code":0}"#, false),
+            ("200 OK", "not json", false),
+            ("204 No Content", "", true),
+        ] {
+            let (api, thread) = serve_response(status, body);
+            assert_eq!(post_json(&client, &api, "test-key", "test-secret", &serde_json::json!({"node_id":"hbbr@8.8.8.8:21117"})), accepted);
+            let request = thread.join().unwrap();
+            assert!(request.contains("x-node-secret: test-secret"));
+        }
+    }
+
+    #[test]
+    fn authenticated_requests_do_not_follow_redirects() {
+        let destination = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        destination.set_nonblocking(true).unwrap();
+        let headers = format!("Location: http://{}/stolen\r\n", destination.local_addr().unwrap());
+        let (api, thread) = serve_response_with_headers("302 Found", "", &headers);
+        let client = client_builder(false).no_proxy().build().unwrap();
+        let response = with_auth(client.get(api), "test-key", "test-secret").send().unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::FOUND);
+        thread.join().unwrap();
+        assert_eq!(destination.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+    }
+
+    #[test]
+    fn platform_precedence_requires_success_and_releases_when_config_is_cleared() {
+        use std::sync::{atomic::{AtomicBool, Ordering}, Mutex};
+        static ACCEPT: AtomicBool = AtomicBool::new(false);
+        static APPLIED: Mutex<Vec<Vec<String>>> = Mutex::new(Vec::new());
+        static LIMITS: Mutex<Vec<(Option<usize>, Option<usize>, Option<usize>, Option<usize>, Option<usize>)>> = Mutex::new(Vec::new());
+        fn apply(relays: Vec<String>) -> bool {
+            if !ACCEPT.load(Ordering::SeqCst) { return false; }
+            APPLIED.lock().unwrap().push(relays);
+            true
+        }
+        fn limits(a: Option<usize>, b: Option<usize>, c: Option<usize>, d: Option<usize>, e: Option<usize>) {
+            LIMITS.lock().unwrap().push((a, b, c, d, e));
+        }
+        set_relay_apply(apply);
+        set_limits_apply(limits);
+        *PLATFORM_RELAYS.lock().unwrap() = None;
+        let client = client_builder(false).no_proxy().build().unwrap();
+        let config = serde_json::json!({"relay_servers":[" primary:21117 "], "limit_speed_mbps":0, "total_bandwidth_mbps":32, "downgrade_threshold":0.66});
+        let body = serde_json::json!({"code":0,"data":{"config":config.to_string()}}).to_string();
+        for accepted in [false, true] {
+            ACCEPT.store(accepted, Ordering::SeqCst);
+            let (api, thread) = serve_response("200 OK", &body);
+            pull_and_apply_config(&client, &api, "key", "secret", "hbbs@8.8.8.8:21116");
+            thread.join().unwrap();
+            assert_eq!(PLATFORM_RELAYS.lock().unwrap().is_some(), accepted);
+        }
+        assert_eq!(APPLIED.lock().unwrap().len(), 1);
+        assert_eq!(LIMITS.lock().unwrap()[0], (Some(0), None, Some(32 * 1024 * 1024), Some(66), None));
+        let relays = r#"{"code":0,"data":{"relays":[{"addr":" scheduled:21117 "},{"addr":"scheduled:21117"}]}}"#;
+        let (api, thread) = serve_response("200 OK", relays);
+        pull_and_apply_relays(&client, &api, "key", "secret");
+        thread.join().unwrap();
+        assert_eq!(APPLIED.lock().unwrap().len(), 1);
+        for (status, body) in [
+            ("500 Internal Server Error", body.as_str()),
+            ("200 OK", r#"{"code":1,"data":{"config":"{}"}}"#),
+            ("200 OK", r#"{"code":0,"data":{}}"#),
+            ("200 OK", r#"{"code":0,"data":{"config":"null"}}"#),
+        ] {
+            let (api, thread) = serve_response(status, body);
+            pull_and_apply_config(&client, &api, "key", "secret", "node");
+            thread.join().unwrap();
+            assert!(PLATFORM_RELAYS.lock().unwrap().is_some());
+        }
+        for (status, body) in [
+            ("503 Service Unavailable", relays),
+            ("200 OK", r#"{"code":1,"data":{"relays":[{"addr":"bad:21117"}]}}"#),
+        ] {
+            let (api, thread) = serve_response(status, body);
+            pull_and_apply_relays(&client, &api, "key", "secret");
+            thread.join().unwrap();
+            assert_eq!(APPLIED.lock().unwrap().len(), 1);
+        }
+        let (api, thread) = serve_response("200 OK", r#"{"code":0,"data":{"config":""}}"#);
+        pull_and_apply_config(&client, &api, "key", "secret", "node");
+        thread.join().unwrap();
+        assert!(PLATFORM_RELAYS.lock().unwrap().is_none());
+        let (api, thread) = serve_response("200 OK", relays);
+        pull_and_apply_relays(&client, &api, "key", "secret");
+        thread.join().unwrap();
+        assert_eq!(APPLIED.lock().unwrap().last().unwrap(), &vec!["scheduled:21117".to_owned()]);
     }
 
     #[test]
@@ -1565,15 +1808,45 @@ mod tests {
 
     #[test]
     fn remote_config_distinguishes_unlimited_from_unspecified() {
-        let cfg = serde_json::json!({"zero": 0, "null": null, "negative": -1, "float": 32.0});
+        let cfg = serde_json::json!({"zero": 0, "null": null, "negative": -1, "float": 32.0, "fraction":0.5, "overflow":1e100});
         assert_eq!(cfg_u64(&cfg, "zero"), Some(0));
         assert_eq!(cfg_u64(&cfg, "null"), None);
         assert_eq!(cfg_u64(&cfg, "missing"), None);
         assert_eq!(cfg_u64(&cfg, "negative"), None);
         assert_eq!(cfg_u64(&cfg, "float"), Some(32));
+        assert_eq!(cfg_u64(&cfg, "fraction"), None);
+        assert_eq!(cfg_u64(&cfg, "overflow"), None);
         assert_eq!(normalize_threshold(0.66), Some(66));
         assert_eq!(normalize_threshold(0.0), Some(0));
         assert_eq!(normalize_threshold(f64::NAN), None);
+    }
+
+    #[test]
+    fn metric_sources_keep_independent_baselines_across_failed_samples() {
+        let start = Instant::now();
+        let mut previous = None;
+        let mut out = NodeMetrics::default();
+        update_metrics(&mut previous, start, Some((100, 40)), Some((1000, 2000)), &mut out);
+        update_metrics(&mut previous, start + Duration::from_secs(10), None, Some((2000, 4000)), &mut out);
+        assert_eq!((out.bw_in, out.bw_out), (800, 1600));
+        out = NodeMetrics::default();
+        update_metrics(&mut previous, start + Duration::from_secs(20), Some((200, 80)), None, &mut out);
+        assert_eq!(out.cpu_pct, 60);
+        update_metrics(&mut previous, start + Duration::from_secs(30), Some((300, 120)), Some((4000, 8000)), &mut out);
+        assert_eq!((out.bw_in, out.bw_out), (800, 1600));
+        update_metrics(&mut previous, start + Duration::from_secs(40), Some((1, 0)), Some((0, 0)), &mut out);
+        assert_eq!((out.bw_in, out.bw_out), (0, 0));
+        assert!(out.cpu_pct <= 100);
+    }
+
+    #[test]
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    fn platform_metrics_return_valid_counters() {
+        let (total, idle) = platform_cpu_times().unwrap();
+        assert!(total >= idle);
+        assert!(platform_mem_used_pct().unwrap() <= 100);
+        #[cfg(target_os = "linux")]
+        assert!(read_net_bytes().is_some());
     }
 
     #[test]

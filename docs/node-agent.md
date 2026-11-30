@@ -2,6 +2,8 @@
 
 This document includes the laiyouxing fork's optional agent and deployment guidance. In this checkout, the existing s6/API deployment, authenticated UDP hole punching, 30-second relay write timeout, configured downgrade rate, and console number formats are preserved. Relay priority applies after an agent-supplied list is accepted; local lists retain the existing capacity-based selection. New GHCR builds publish under the current repository owner's namespace. The agent remains disabled unless `RD_API_SERVER` is configured.
 
+The agent verifies HTTPS certificates by default. For a private/self-signed CA, set `RD_API_CA_CERT` to its PEM certificate file. `RD_API_INSECURE_TLS=true` retains the fork's unverified TLS mode as an explicit opt-in. Authenticated API requests do not follow redirects. Auto-detected addresses use the effective server port, including `--port` and the existing hbbr `PORT + 1` convention.
+
 基于 [rustdesk-server](https://github.com/rustdesk/rustdesk-server)（经 [lejianwen/rustdesk-server](https://github.com/lejianwen/rustdesk-server) 分支）的定制版本，面向**多站点、多中继的私有化部署**。
 
 配套组件：客户端 [rustdesk_private](https://github.com/laiyouxing/rustdesk_private) · API 服务 [rustdesk-api](https://github.com/laiyouxing/rustdesk-api) · 管理前端 [rustdesk-api-web](https://github.com/laiyouxing/rustdesk-api-web) · 总仓库 [rustdesk-custom](https://github.com/laiyouxing/rustdesk-custom)
@@ -66,7 +68,7 @@ CI 产出 `hbbs.exe` / `hbbr.exe`，可用 NSSM 注册为服务（见下文）�
 
 ```bash
 # hbbs
-hbbs -r "<中继地址列表>" --mask "<内网网段>" --must-login Y
+RUSTDESK_API_JWT_KEY="<API-JWT-signing-secret>" hbbs -k "<KEY>" -r "<中继地址列表>" --mask "<内网网段>" --must-login Y
 
 # hbbr（-k 必须与 hbbs 一致）
 hbbr -k "<KEY>"
@@ -107,14 +109,14 @@ nssm start RustDeskHbbr
 |---|---|
 | Linux 静态二进制 | Release 资产的 `hbbs` / `hbbr` / `rustdesk-utils` |
 | Windows 二进制 | Release 资产的 `hbbs.exe` / `hbbr.exe` |
-| Docker 镜像 | `ghcr.io/laiyouxing/rustdesk-server-hbbs:{tag}-amd64`、`-hbbr:{tag}-amd64` |
-| 其它架构镜像 | amd64 / arm64v8 / armv7 / i386 |
+| Docker 镜像 | `ghcr.io/<repository-owner>/rustdesk-server-hbbs:{tag}-amd64`、`-hbbr:{tag}-amd64` |
+| GHCR workflow architecture | amd64; existing s6 workflows retain their own architecture matrices |
 
 推 `X.Y.Z` 格式的 tag 即触发构建（`docker-publish.yaml`），同时产出镜像与 Release 资产。
 
 ## 上游既有特性（保留）
 
-- `--must-login Y`：强制登录才能建立连接（**只拦打洞请求，不影响注册**）
+- `--must-login Y`: require a valid JWT for both punch-hole and relay requests; registration remains available. A non-empty `RUSTDESK_API_JWT_KEY` is required at startup.
 - `RUSTDESK_API_JWT_KEY`：设置后通过 JWT 校验 token 合法性
 - 支持 client websocket（客户端 ≥ 1.4.1）
 - IPv6 / 中继前打洞（Phase3 已在客户端侧移除，服务端保持兼容）

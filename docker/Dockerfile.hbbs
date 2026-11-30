@@ -1,20 +1,19 @@
 # syntax=docker/dockerfile:1
 # RustDesk hbbs（本仓库定制版）—— musl 静态二进制，scratch 基础镜像
 #
-# ⚠️ scratch 镜像里**没有 ca-certificates**。内置集群 agent（src/node_agent.rs）
-#    访问 https:// api-server 时依赖 reqwest 的 `danger_accept_invalid_certs(true)`
-#    （见 node_agent::build_client）：
-#      - 自签名证书可以直接用（生产就是这个场景）；
-#      - 但也意味着**证书链不做校验**，中间人可劫持 agent 上报。
-#    如需严格 TLS：换成带 ca-certificates 的基础镜像（如 alpine），把 CA 证书
-#    放到 /etc/ssl/certs/ 后再关掉 danger_accept_invalid_certs。
+# The agent verifies HTTPS certificates. Mount a private CA and set RD_API_CA_CERT
+# for private deployments; RD_API_INSECURE_TLS=true explicitly enables legacy TLS.
 #
 # 节点密钥缓存：agent 把服务端轮换下发的新密钥写到**工作目录**的 `.node_secret`
 # （优先级高于 RD_NODE_SECRET）。容器重建会丢缓存并退回环境变量，因此容器部署
 # 要么保证 RD_NODE_SECRET 是最新值，要么持久化工作目录（如 -w /data -v hbbs-data:/data）。
 # 构建：docker build -f Dockerfile.hbbs -t rustdesk-hbbs:1.1.17 .
+FROM alpine:3.20 AS certificates
+RUN apk add --no-cache ca-certificates
 FROM scratch
+COPY --from=certificates /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 COPY hbbs /usr/local/bin/hbbs
 ENV TZ=Asia/Shanghai
 EXPOSE 21115 21116 21118
+EXPOSE 21116/udp
 ENTRYPOINT ["/usr/local/bin/hbbs"]

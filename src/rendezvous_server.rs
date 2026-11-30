@@ -49,8 +49,7 @@ enum Data {
     Msg(Box<RendezvousMessage>, SocketAddr),
     RelayServers0(String),
     ScheduledRelayServers(String),
-    RelayLoads(HashMap<String, i32>),
-    RelayServers(Arc<RelayServers>, RelayServers),
+    RelayServers(Arc<RelayServers>, RelayServers, HashMap<String, i32>),
     /// 从当前中继列表里剔除指定地址（管理员手动下线）。
     RelayRemove(Vec<String>),
 }
@@ -75,7 +74,7 @@ fn set_relay_update_tx(tx: Sender) {
 /// 列表**顺序即调度优先级**：api-server 已按分数排好序，选中继时按顺序优先，
 /// 不再做轮转（轮转会让"人工权重/调度权重"在选路上完全看不出效果）。
 pub fn apply_relay_list(list: Vec<String>) -> bool {
-    if list.is_empty() {
+    if normalize_relay_entries(&list.join(",")).is_empty() {
         return false;
     }
     match RELAY_UPDATE_TX.get() {
@@ -730,13 +729,10 @@ impl RendezvousServer {
                         Data::Msg(msg, addr) => { allow_err!(socket.send(msg.as_ref(), addr).await); }
                         Data::RelayServers0(rs) => { self.parse_relay_servers(&rs); self.cluster_relay_order = false; }
                         Data::ScheduledRelayServers(rs) => { self.parse_relay_servers(&rs); self.cluster_relay_order = true; }
-                        Data::RelayServers(baseline, rs) => {
-                            if Arc::ptr_eq(&baseline, &self.relay_servers0) {
-                                self.relay_servers = Arc::new(rs);
-                            }
+                        Data::RelayServers(baseline, rs, loads) => {
+                            self.apply_relay_health(&baseline, rs, loads).await;
                         }
                         Data::RelayRemove(addrs) => { self.remove_relay_servers(&addrs); }
-                        Data::RelayLoads(loads) => { *self.relay_loads.lock().await = loads; }
                     }
                 }
                 res = socket.next() => {
@@ -954,7 +950,7 @@ impl RendezvousServer {
             match msg_in.union {
                 Some(rendezvous_message::Union::RegisterPeer(rp)) => {
                     // B registered
-                    if !rp.id.is_empty() {
+                    if !rp.id.is_empty() && rp.id.len() <= MAX_PEER_ID_LEN {
                         log::trace!("New peer registered: {:?} {:?}", &rp.id, &addr);
                         let peer_id = rp.id.clone();
                         let mut request_pk = self.update_addr(peer_id.clone(), addr).await;
@@ -1500,7 +1496,7 @@ impl RendezvousServer {
                 }
                 ph.nat_type = NatType::SYMMETRIC.into(); // will force relay
             }
-            let same_intranet: bool = !ws
+            let same_intranet: bool = !ws && !target_ws
                 && (peer_is_lan && is_lan || {
                     match (peer_addr, addr) {
                         (SocketAddr::V4(a), SocketAddr::V4(b)) => a.ip() == b.ip(),
@@ -1817,6 +1813,19 @@ impl RendezvousServer {
         self.relay_servers0 = Arc::new(rs.clone());
         self.relay_servers = self.relay_servers0.clone();
         self.relay_infos = infos;
+    }
+
+    async fn apply_relay_health(
+        &mut self,
+        baseline: &Arc<RelayServers>,
+        servers: RelayServers,
+        loads: HashMap<String, i32>,
+    ) {
+        if Arc::ptr_eq(baseline, &self.relay_servers0) {
+            // Empty results must clear stale healthy relays and their old load values too.
+            self.relay_servers = Arc::new(servers);
+            *self.relay_loads.lock().await = loads;
+        }
     }
 
     /// 从当前中继列表里剔除指定地址（管理员手动下线）。
@@ -2380,6 +2389,25 @@ impl RendezvousServer {
     }
 }
 
+async fn read_relay_load(stream: &mut TcpStream) -> std::io::Result<Option<i32>> {
+    use hbb_common::tokio::io::AsyncReadExt;
+    let mut buffer = [0u8; 128];
+    let mut length = 0;
+    while length < buffer.len() {
+        let received = stream.read(&mut buffer[length..]).await?;
+        if received == 0 {
+            break;
+        }
+        length += received;
+        match serde_json::from_slice::<serde_json::Value>(&buffer[..length]) {
+            Ok(value) => return Ok(value["connections"].as_u64().and_then(|value| i32::try_from(value).ok())),
+            Err(error) if error.is_eof() => {}
+            Err(_) => break,
+        }
+    }
+    Ok(None)
+}
+
 async fn check_relay_servers(rs0: Arc<RelayServers>, tx: Sender) {
     let mut futs = Vec::new();
     // 存活结果按 rs0 的**下标**回填，而不是"探测完就 push"。
@@ -2401,28 +2429,14 @@ async fn check_relay_servers(rs0: Arc<RelayServers>, tx: Sender) {
                 }
                 // Query load via raw TCP (send 0x00, read JSON response)
                 // Use raw TcpStream because FramedStream adds length-delimited framing
-                use hbb_common::tokio::io::AsyncReadExt;
                 use hbb_common::tokio::io::AsyncWriteExt;
                 if let Ok(Ok(mut raw)) =
                     hbb_common::timeout(2_000, hbb_common::tokio::net::TcpStream::connect(&host))
                         .await
                 {
                     let _ = hbb_common::timeout(2_000, raw.write_all(&[0x00])).await;
-                    let mut buf = [0u8; 128];
-                    if let Ok(Ok(n)) = hbb_common::timeout(2000, raw.read(&mut buf)).await {
-                        let text = String::from_utf8_lossy(&buf[..n]);
-                        if let Some(start) = text.find("connections") {
-                            let colon = text[start..].find(':').map(|i| start + i + 1).unwrap_or(0);
-                            if colon > 0 {
-                                let val_end = text[colon..]
-                                    .find(|c: char| !c.is_digit(10))
-                                    .map(|i| colon + i)
-                                    .unwrap_or(n);
-                                if let Ok(conns) = text[colon..val_end].trim().parse::<i32>() {
-                                    loads.lock().await.insert(host, conns);
-                                }
-                            }
-                        }
+                    if let Ok(Ok(Some(connections))) = hbb_common::timeout(2000, read_relay_load(&mut raw)).await {
+                        loads.lock().await.insert(host, connections);
                     }
                 }
             }
@@ -2435,11 +2449,8 @@ async fn check_relay_servers(rs0: Arc<RelayServers>, tx: Sender) {
         let slots = alive.lock().await;
         slots.iter().flatten().cloned().collect()
     };
-    if !rs.is_empty() {
-        try_queue_data(&tx, Data::RelayServers(rs0, rs));
-    }
     let loads = std::mem::take(&mut *loads.lock().await);
-    try_queue_data(&tx, Data::RelayLoads(loads));
+    try_queue_data(&tx, Data::RelayServers(rs0, rs, loads));
 }
 
 // temp solution to solve udp socket failure
@@ -2575,6 +2586,367 @@ fn get_symmetric_key_from_msg(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    static PUNCH_TEST_LOCK: Mutex<()> = Mutex::const_new(());
+    static RELAY_TOGGLE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    async fn test_server() -> (tempfile::TempDir, RendezvousServer, Receiver) {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("peers.sqlite3");
+        let db = crate::database::Database::new(path.to_str().unwrap()).await.unwrap();
+        let (tx, rx) = mpsc::channel(64);
+        let (public, secret) = box_::gen_keypair();
+        let server = RendezvousServer {
+            tcp_punch: Default::default(),
+            pm: PeerMap::with_database(db),
+            tx,
+            relay_servers: Default::default(),
+            relay_servers0: Default::default(),
+            relay_infos: Default::default(),
+            cluster_relay_order: false,
+            relay_loads: Default::default(),
+            rendezvous_servers: Default::default(),
+            inner: Arc::new(Inner {
+                serial: 0, version: String::new(), software_url: String::new(),
+                mask: Vec::new(), local_ip: String::new(), sk: None,
+                secure_tcp_pk_b: public, secure_tcp_sk_b: secret,
+            }),
+            ws_map: Default::default(),
+            relay_check_running: Arc::new(AtomicBool::new(false)),
+        };
+        (directory, server, rx)
+    }
+
+    async fn websocket_sink() -> (Sink, tokio_tungstenite::WebSocketStream<TcpStream>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accept = async {
+            let (stream, _) = listener.accept().await.unwrap();
+            let ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let (sink, _read) = ws.split();
+            Sink::Wss(Arc::new(Mutex::new(SafeWsSink { sink, encrypt: None })))
+        };
+        let connect = async {
+            let stream = TcpStream::connect(addr).await.unwrap();
+            tokio_tungstenite::client_async(format!("ws://{addr}"), stream).await.unwrap().0
+        };
+        tokio::join!(accept, connect)
+    }
+
+    #[tokio::test]
+    async fn relay_load_queries_accept_fragmented_json_and_preserve_configured_order() {
+        use hbb_common::tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut addresses = Vec::new();
+        let mut responders = Vec::new();
+        for (connections, delay) in [(7, 0.1), (2, 0.0)] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            addresses.push(listener.local_addr().unwrap().to_string());
+            responders.push(tokio::spawn(async move {
+                for _ in 0..2 {
+                    let (mut client, _) = listener.accept().await.unwrap();
+                    let mut query = [0];
+                    if client.read(&mut query).await.unwrap() == 1 {
+                        assert_eq!(query[0], 0);
+                        hbb_common::sleep(delay).await;
+                        client.write_all(b"{\"connections\": ").await.unwrap();
+                        hbb_common::sleep(0.01).await;
+                        client.write_all(format!("{connections}}}").as_bytes()).await.unwrap();
+                    }
+                }
+            }));
+        }
+        let original = Arc::new(addresses.clone());
+        let (tx, mut rx) = mpsc::channel(1);
+        check_relay_servers(original.clone(), tx).await;
+        let Data::RelayServers(baseline, alive, loads) = rx.recv().await.unwrap() else { panic!("expected one atomic health/load update"); };
+        assert!(Arc::ptr_eq(&baseline, &original));
+        assert_eq!(alive, addresses);
+        assert_eq!(loads[&addresses[0]], 7);
+        assert_eq!(loads[&addresses[1]], 2);
+        for responder in responders {
+            responder.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn malformed_and_oversized_relay_load_responses_are_ignored() {
+        use hbb_common::tokio::io::AsyncWriteExt;
+        for response in [b"{\"connections\": -1}".to_vec(), b"{\"connections\": 2147483648}".to_vec(),
+            b"not json".to_vec(), b"{\"other\": 1}".to_vec(), b"{\"connections\": \"7\"}".to_vec(), vec![b' '; 256], b"{\"connections\":".to_vec()] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let writer = tokio::spawn(async move {
+                let (mut peer, _) = listener.accept().await.unwrap();
+                peer.write_all(&response).await.unwrap();
+            });
+            let mut reader = TcpStream::connect(address).await.unwrap();
+            assert_eq!(read_relay_load(&mut reader).await.unwrap(), None);
+            writer.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn server_keys_sign_peer_identity_and_lan_masks_cover_mapped_addresses() {
+        let (_directory, mut server, _rx) = test_server().await;
+        let (public, secret) = sign::gen_keypair();
+        let supplied = base64::encode(&secret.0);
+        let (key, loaded) = RendezvousServer::get_server_sk(&supplied).unwrap();
+        assert_eq!(key, base64::encode(public));
+        assert_eq!(loaded.unwrap().0, secret.0);
+        assert!(RendezvousServer::get_server_sk(&key).unwrap().1.is_none());
+        let mut inner = (*server.inner).clone();
+        inner.sk = Some(secret);
+        inner.mask = vec!["192.0.2.0/24".parse().unwrap()];
+        server.inner = Arc::new(inner);
+        let peer = server.pm.get_or("signed-peer").await;
+        peer.write().await.pk = vec![7; 32].into();
+        assert!(server.get_pk("", "signed-peer".into()).await.is_empty());
+        assert!(server.get_pk("1.2.3", "missing-peer".into()).await.is_empty());
+        let signed = server.get_pk("1.2.3", "signed-peer".into()).await;
+        let message = sign::verify(&signed, &public).unwrap();
+        let identity = hbb_common::message_proto::IdPk::parse_from_bytes(&message).unwrap();
+        assert_eq!(identity.id, "signed-peer");
+        assert_eq!(&identity.pk[..], &[7; 32]);
+        for (address, expected) in [("192.0.2.10:24000", true), ("[::ffff:192.0.2.10]:24000", true),
+            ("198.51.100.10:24000", false), ("[2001:db8::1]:24000", false)] {
+            assert_eq!(server.is_lan(address.parse().unwrap()), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_health_checks_clear_relays_and_loads_without_losing_configuration() {
+        let (_directory, mut server, mut rx) = test_server().await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        drop(listener);
+        server.parse_relay_servers(&address);
+        server.relay_loads.lock().await.insert(address.clone(), 42);
+        check_relay_servers(server.relay_servers0.clone(), server.tx.clone()).await;
+        match rx.recv().await.unwrap() {
+            Data::RelayServers(baseline, relays, loads) => server.apply_relay_health(&baseline, relays, loads).await,
+            other => panic!("unexpected update: {other:?}"),
+        }
+        assert!(server.relay_servers.is_empty());
+        assert!(server.relay_loads.lock().await.is_empty());
+        assert_eq!(&*server.relay_servers0, &[address]);
+        assert_eq!(server.relay_infos.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn stale_health_checks_cannot_restore_removed_relays_or_loads() {
+        let (_directory, mut server, _rx) = test_server().await;
+        server.parse_relay_servers("relay-a:21117:25,relay-b:21117:75");
+        let old = server.relay_servers0.clone();
+        server.remove_relay_servers(&["relay-a:21117".to_owned()]);
+        let current_loads = HashMap::from([("relay-b:21117".to_owned(), 5)]);
+        *server.relay_loads.lock().await = current_loads.clone();
+        server.apply_relay_health(&old, (*old).clone(), HashMap::new()).await;
+        assert_eq!(&*server.relay_servers, &["relay-b:21117"]);
+        assert_eq!(*server.relay_loads.lock().await, current_loads);
+        assert_eq!(server.relay_infos, vec![RelayInfo { address: "relay-b:21117".to_owned(), capacity: 75 }]);
+        server.parse_relay_servers("relay-c:21117:100");
+        server.apply_relay_health(&old, (*old).clone(), HashMap::new()).await;
+        assert_eq!(&*server.relay_servers, &["relay-c:21117"]);
+    }
+
+    #[tokio::test]
+    async fn local_selection_and_relay_toggle_preserve_capacity_configuration() {
+        let _guard = RELAY_TOGGLE_TEST_LOCK.lock().unwrap();
+        let (_directory, mut server, mut rx) = test_server().await;
+        server.parse_relay_servers("relay:21117:25,relay:21118:100");
+        *server.relay_loads.lock().await = HashMap::from([
+            ("relay:21117".to_owned(), 20), ("relay:21118".to_owned(), 10),
+        ]);
+        assert_eq!(server.get_relay_server(Ipv4Addr::LOCALHOST.into(), Ipv4Addr::LOCALHOST.into()).await, "relay:21118");
+        let configured = server.relay_servers0.clone();
+        server.check_cmd("aur Y").await;
+        server.check_cmd("aur invalid").await;
+        server.check_cmd("aur N").await;
+        assert!(Arc::ptr_eq(&configured, &server.relay_servers0));
+        assert_eq!(server.relay_infos[0].capacity, 25);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn udp_punch_requests_keep_authentication_and_forwarding() {
+        let _guard = PUNCH_TEST_LOCK.lock().await;
+        let (_directory, mut server, mut rx) = test_server().await;
+        let peer = server.pm.get_or("peer-udp").await;
+        let peer_addr: SocketAddr = "192.0.2.10:24000".parse().unwrap();
+        { let mut peer = peer.write().await; peer.socket_addr = peer_addr; peer.last_reg_time = Instant::now(); }
+        let source: SocketAddr = "198.51.100.10:24001".parse().unwrap();
+        let mut socket = create_udp_listener(Some(Ipv4Addr::LOCALHOST.into()), 0, 0).await.unwrap();
+        for (supplied, allowed) in [("wrong-key", false), ("test-key", true)] {
+            let mut msg = RendezvousMessage::new();
+            msg.set_punch_hole_request(PunchHoleRequest {
+                id: "peer-udp".to_owned(), licence_key: supplied.to_owned(), ..Default::default()
+            });
+            server.handle_udp(&BytesMut::from(msg.write_to_bytes().unwrap().as_slice()), source, &mut socket, "test-key").await.unwrap();
+            let Data::Msg(reply, destination) = rx.recv().await.unwrap() else { panic!("expected UDP reply"); };
+            if allowed {
+                assert_eq!(destination, peer_addr);
+                assert!(matches!(reply.union, Some(rendezvous_message::Union::PunchHole(_))));
+            } else {
+                assert_eq!(destination, source);
+                let Some(rendezvous_message::Union::PunchHoleResponse(response)) = reply.union else { panic!("expected auth failure"); };
+                assert_eq!(response.failure.enum_value().unwrap(), punch_hole_response::Failure::LICENSE_MISMATCH);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_websocket_target_on_the_same_ip_always_uses_the_relay_path() {
+        let _guard = PUNCH_TEST_LOCK.lock().await;
+        let (_directory, mut server, _rx) = test_server().await;
+        let peer = server.pm.get_or("websocket-target").await;
+        let address: SocketAddr = "192.0.2.10:24000".parse().unwrap();
+        peer.write().await.socket_addr = address;
+        let (sink, _client) = websocket_sink().await;
+        let sink = Some(sink);
+        assert!(server.register_ws_route("websocket-target".into(), 1, &sink).await);
+        let request = PunchHoleRequest { id: "websocket-target".into(), licence_key: "test-key".into(), ..Default::default() };
+        let (response, destination) = server.handle_punch_hole_request("192.0.2.10:24001".parse().unwrap(), request, "test-key", false).await.unwrap();
+        assert_eq!(destination, Some(address));
+        let Some(rendezvous_message::Union::PunchHole(punch)) = response.union else { panic!("a WebSocket target must not receive FetchLocalAddr"); };
+        assert!(punch.force_relay);
+        assert_eq!(punch.nat_type.enum_value().unwrap(), NatType::SYMMETRIC);
+    }
+
+    #[tokio::test]
+    async fn websocket_replacement_survives_old_cleanup_and_reports_presence() {
+        let (_directory, mut server, _rx) = test_server().await;
+        let (old_sink, _old_client) = websocket_sink().await;
+        let (new_sink, mut new_client) = websocket_sink().await;
+        let old_sink = Some(old_sink);
+        let new_sink = Some(new_sink);
+        assert!(server.register_ws_route("peer-ws".into(), 1, &old_sink).await);
+        assert!(server.register_ws_route("peer-ws".into(), 2, &new_sink).await);
+        assert!(!server.register_ws_route("peer-ws".into(), 1, &old_sink).await);
+        server.remove_ws_route_if_owner("peer-ws", 1).await;
+        assert_eq!(&server.peers_online_state(vec!["peer-ws".into()]).await[..], &[0x80]);
+        let mut msg = RendezvousMessage::new();
+        msg.set_register_peer_response(RegisterPeerResponse::default());
+        assert!(server.send_to_ws_peer("peer-ws", &msg).await);
+        let received = timeout(1000, new_client.next()).await.unwrap().unwrap().unwrap().into_data();
+        assert_eq!(RendezvousMessage::parse_from_bytes(&received).unwrap(), msg);
+        drop(new_sink);
+        assert!(!server.has_live_ws_route("peer-ws").await);
+        assert_eq!(&server.peers_online_state(vec!["peer-ws".into()]).await[..], &[0]);
+    }
+
+    #[tokio::test]
+    async fn pending_sinks_keep_the_new_owner_and_expire_stale_entries() {
+        let (_directory, server, _rx) = test_server().await;
+        let (sink, _client) = websocket_sink().await;
+        let mut sink = Some(sink);
+        let mapped: SocketAddr = "[::ffff:192.0.2.10]:24000".parse().unwrap();
+        let plain = try_into_v4(mapped);
+        server.store_pending_sink(mapped, &mut sink, true, 1).await;
+        server.store_pending_sink(plain, &mut sink, true, 2).await;
+        server.remove_pending_if_owner(mapped, 1).await;
+        assert_eq!(server.tcp_punch.lock().await.get(&plain).unwrap().connection_id, 2);
+        server.tcp_punch.lock().await.get_mut(&plain).unwrap().created_at = Instant::now() - Duration::from_secs(PENDING_SINK_TTL_SEC + 1);
+        server.housekeeping().await;
+        assert!(server.tcp_punch.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn long_offline_peers_stay_offline_and_do_not_inflate_metrics() {
+        let (_directory, mut server, _rx) = test_server().await;
+        for days in [25, 30, 50] {
+            let peer = server.pm.get_or(&format!("offline-{days}")).await;
+            peer.write().await.last_reg_time = Instant::now() - Duration::from_secs(days * 86400);
+        }
+        let current = server.pm.get_or("online-peer").await;
+        current.write().await.last_reg_time = Instant::now();
+        assert_eq!(&server.peers_online_state(vec!["offline-25".into(), "offline-30".into(), "offline-50".into(), "online-peer".into()]).await[..], &[0x10]);
+        assert_eq!(server.pm.online_count(REG_TIMEOUT).await, 1);
+    }
+
+    #[tokio::test]
+    async fn pruning_preserves_persisted_keys_and_active_or_protected_peers() {
+        let (_directory, server, _rx) = test_server().await;
+        let guid = server.pm.db.insert_peer("persisted-peer", b"test-uuid", &[7; 32], "{}").await.unwrap();
+        let persisted = server.pm.get("persisted-peer").await.unwrap();
+        persisted.write().await.last_reg_time = Instant::now() - Duration::from_secs(600);
+        drop(persisted);
+        let active = server.pm.get_or("active-peer").await;
+        active.write().await.last_reg_time = Instant::now() - Duration::from_secs(600);
+        let protected = server.pm.get_or("protected-peer").await;
+        protected.write().await.last_reg_time = Instant::now() - Duration::from_secs(600);
+        drop(protected);
+        let protected_ids = HashSet::from(["protected-peer".to_owned()]);
+        assert_eq!(server.pm.prune_idle(Duration::from_secs(300), &protected_ids).await, 1);
+        assert!(!server.pm.is_in_memory("persisted-peer").await);
+        assert!(server.pm.is_in_memory("active-peer").await);
+        assert!(server.pm.is_in_memory("protected-peer").await);
+        let reloaded = server.pm.get("persisted-peer").await.unwrap();
+        let reloaded = reloaded.read().await;
+        assert_eq!(reloaded.guid, guid);
+        assert_eq!(&reloaded.uuid[..], b"test-uuid");
+        assert_eq!(&reloaded.pk[..], &[7; 32]);
+    }
+
+    #[tokio::test]
+    async fn peer_id_bounds_cover_udp_tcp_and_websocket_registration() {
+        let (_directory, mut server, mut rx) = test_server().await;
+        let addr: SocketAddr = "127.0.0.1:24000".parse().unwrap();
+        let mut socket = create_udp_listener(Some(Ipv4Addr::LOCALHOST.into()), 0, 0).await.unwrap();
+        let too_long = "a".repeat(MAX_PEER_ID_LEN + 1);
+        let invalid_peer = server.pm.get_or(&too_long).await;
+        invalid_peer.write().await.pk = vec![1; 32].into();
+        let original_addr = invalid_peer.read().await.socket_addr;
+        let mut msg = RendezvousMessage::new();
+        msg.set_register_peer(RegisterPeer { id: too_long.clone(), ..Default::default() });
+        let bytes = msg.write_to_bytes().unwrap();
+        server.handle_udp(&BytesMut::from(bytes.as_slice()), addr, &mut socket, "").await.unwrap();
+        assert_eq!(invalid_peer.read().await.socket_addr, original_addr);
+        for ws in [false, true] {
+            server.handle_tcp(&bytes, &mut None, addr, "", ws, 1, &mut None).await;
+            assert_eq!(invalid_peer.read().await.socket_addr, original_addr);
+        }
+        let result = server.handle_register_pk(RegisterPk { id: too_long, ..Default::default() }, addr, false).await;
+        assert_eq!(result, Err(register_pk_response::Result::INVALID_ID_FORMAT));
+        let valid = "a".repeat(MAX_PEER_ID_LEN);
+        let valid_peer = server.pm.get_or(&valid).await;
+        valid_peer.write().await.pk = vec![1; 32].into();
+        msg.set_register_peer(RegisterPeer { id: valid.clone(), ..Default::default() });
+        server.handle_tcp(&msg.write_to_bytes().unwrap(), &mut None, addr, "", false, 1, &mut None).await;
+        assert_eq!(valid_peer.read().await.socket_addr, addr);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn relay_forwarding_keeps_license_checks_and_strips_untrusted_controls() {
+        let (_directory, mut server, mut rx) = test_server().await;
+        let peer = server.pm.get_or("peer-relay").await;
+        let destination: SocketAddr = "192.0.2.10:24000".parse().unwrap();
+        peer.write().await.socket_addr = destination;
+        let source: SocketAddr = "198.51.100.10:24001".parse().unwrap();
+        for (supplied, allowed) in [("wrong-key", false), ("test-key", true)] {
+            let mut request = RequestRelay {
+                id: "peer-relay".to_owned(), uuid: "valid-relay-id".to_owned(),
+                licence_key: supplied.to_owned(), token: "test-token".to_owned(), ..Default::default()
+            };
+            request.control_permissions.mut_or_insert_default().permissions = 2;
+            request.controlled_context.mut_or_insert_default().conn_audit_ref = "test-audit".to_owned();
+            let mut msg = RendezvousMessage::new();
+            msg.set_request_relay(request);
+            assert_eq!(server.handle_tcp(&msg.write_to_bytes().unwrap(), &mut None, source, "test-key", false, 1, &mut None).await, allowed);
+            if allowed {
+                let Data::Msg(reply, addr) = rx.recv().await.unwrap() else { panic!("expected relay request"); };
+                assert_eq!(addr, destination);
+                let Some(rendezvous_message::Union::RequestRelay(forwarded)) = reply.union else { panic!("expected relay request"); };
+                assert!(forwarded.token.is_empty());
+                assert!(forwarded.control_permissions.is_none());
+                assert!(forwarded.controlled_context.is_none());
+                assert_eq!(forwarded.uuid, "valid-relay-id");
+                assert_eq!(AddrMangle::decode(&forwarded.socket_addr), source);
+            } else {
+                assert!(rx.try_recv().is_err());
+            }
+        }
+    }
 
     #[test]
     fn scheduled_relays_follow_priority_with_exact_addresses_and_capacity() {
@@ -2718,6 +3090,7 @@ mod tests {
 
     #[test]
     fn always_use_relay_toggle_accepts_only_y_or_n() {
+        let _guard = RELAY_TOGGLE_TEST_LOCK.lock().unwrap();
         ALWAYS_USE_RELAY.store(false, Ordering::SeqCst);
         assert_eq!(set_always_use_relay("y"), Ok(()));
         assert!(ALWAYS_USE_RELAY.load(Ordering::SeqCst));
@@ -2845,6 +3218,7 @@ mod tests {
 
     #[hbb_common::tokio::test]
     async fn punch_reqs_bounded() {
+        let _guard = PUNCH_TEST_LOCK.lock().await;
         let max = *PUNCH_REQ_MAX;
         // 31 ids keep every request just outside the 30-entry dedupe window;
         // one request at least, so MAX_PUNCH_REQUESTS=0 is exercised too

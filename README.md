@@ -416,3 +416,23 @@ Secret Key:  egAVd44u33ZEUIDTtksGcHeVeAwywarEdHmf99KM5ajwEsuG3NQFT9coAfiZ6nen4hf
 ## Optional cluster agent
 
 See [cluster agent and deployment documentation](docs/node-agent.md). The agent is disabled unless RD_API_SERVER is configured; existing s6/API deployment remains supported.
+
+## Regression tests and coverage
+
+Run `bash scripts/test-containers.sh` with Docker or Podman on Linux, or
+`./scripts/Test-Containers.ps1 -StaticImages` on Windows with the existing Podman WSL machine.
+The Linux equivalent for the optional production image checks is `bash scripts/test-static-images.sh`.
+The tests use isolated databases, keys and container resources; the source snapshot excludes
+runtime databases, `.env`, keys and Git metadata. They do not publish host ports.
+Use this harness for shared-library tests: some upstream configuration tests write application
+settings paths when run directly on the host.
+
+Reports are written under `target/container-tests/<run>/`: Rust workspace tests, real TCP/UDP/WebSocket
+and cluster-agent HTTPS scenarios, HTML coverage and `production-coverage.json`.
+The production line coverage check excludes inline test modules and requires 80% by default
+(`MINIMUM_LINE_COVERAGE` overrides the floor). It does not measure branch coverage or prove every
+failure path is covered. Production image reports are under `target/container-images/<run>/`.
+The image checks build musl release binaries, repeat the end-to-end scenarios against them,
+and run the repository's hbbs/hbbr Dockerfiles
+on a private container network. Temporary resources are removed; the labelled toolchain image
+and build cache are retained for subsequent runs.

@@ -2,7 +2,7 @@ use clap::App;
 mod common;
 mod relay_server;
 use flexi_logger::*;
-use hbb_common::{config::RELAY_PORT, ResultType};
+use hbb_common::{bail, config::RELAY_PORT, ResultType};
 use relay_server::*;
 mod node_agent;
 mod version;
@@ -41,11 +41,13 @@ fn main() -> ResultType<()> {
     node_agent::set_conns_getter(relay_server::active_conns);
     // 带宽用「中继自身转发字节数」：Windows 没有 /proc，且这比主机网卡总量更准
     node_agent::set_bw_getter(relay_server::relay_bytes);
-    node_agent::start("hbbr");
     let mut port = RELAY_PORT;
     if let Some(v) = common::get_arg_opt("PORT") {
         let v: i32 = v.parse().unwrap_or_default();
         if v > 0 {
+            if v > 65532 {
+                bail!("Invalid port");
+            }
             port = v + 1;
         }
     }
@@ -58,9 +60,15 @@ fn main() -> ResultType<()> {
         .value_of("key")
         .map(str::to_owned)
         .unwrap_or_else(|| common::get_arg("KEY"));
+    let port = matches.value_of("port").map(str::to_owned).unwrap_or_else(|| port.to_string());
+    let parsed_port = port.parse::<u16>()?;
+    if parsed_port == 0 || parsed_port > 65533 {
+        bail!("Invalid port");
+    }
+    node_agent::start_with_port("hbbr", parsed_port);
     start_with_bind(
         bind_addr,
-        matches.value_of("port").unwrap_or(&port.to_string()),
+        &port,
         &key,
     )?;
     Ok(())

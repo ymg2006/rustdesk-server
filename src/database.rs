@@ -146,6 +146,27 @@ impl Database {
 #[cfg(test)]
 mod tests {
     use hbb_common::tokio;
+
+    #[tokio::test]
+    async fn duplicate_ids_and_key_updates_preserve_the_peer_identity_across_reopen() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("peers.sqlite3");
+        let path = path.to_str().unwrap();
+        let db = super::Database::new(path).await.unwrap();
+        let guid = db.insert_peer("original-id", b"original-uuid", b"original-key", "{}").await.unwrap();
+        assert!(db.insert_peer("original-id", b"other-uuid", b"other-key", "{}").await.is_err());
+        assert!(db.get_peer("missing-id").await.unwrap().is_none());
+        db.update_pk(&guid, "updated-id", b"updated-key", r#"{"ip":"192.0.2.10"}"#).await.unwrap();
+        assert!(db.get_peer("original-id").await.unwrap().is_none());
+        drop(db);
+        let reopened = super::Database::new(path).await.unwrap();
+        let peer = reopened.get_peer("updated-id").await.unwrap().unwrap();
+        assert_eq!(peer.guid, guid);
+        assert_eq!(peer.uuid, b"original-uuid");
+        assert_eq!(peer.pk, b"updated-key");
+        assert_eq!(peer.info, r#"{"ip":"192.0.2.10"}"#);
+    }
+
     #[test]
     fn test_insert() {
         insert();
@@ -153,7 +174,9 @@ mod tests {
 
     #[tokio::main(flavor = "multi_thread")]
     async fn insert() {
-        let db = super::Database::new("test.sqlite3").await.unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("test.sqlite3");
+        let db = super::Database::new(path.to_str().unwrap()).await.unwrap();
         let mut jobs = vec![];
         for i in 0..10000 {
             let cloned = db.clone();
@@ -175,6 +198,8 @@ mod tests {
             });
             jobs.push(a);
         }
-        hbb_common::futures::future::join_all(jobs).await;
+        for result in hbb_common::futures::future::join_all(jobs).await {
+            result.unwrap();
+        }
     }
 }

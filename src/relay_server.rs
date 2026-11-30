@@ -187,6 +187,7 @@ pub async fn start_with_bind(bind_addr: Option<IpAddr>, port: &str, key: &str) -
     log::info!("Listening on tcp :{}", port);
     let port2 = port + 2;
     log::info!("Listening on websocket :{}", port2);
+    check_params();
     let main_task = async move {
         loop {
             log::info!("Start");
@@ -223,7 +224,7 @@ fn check_params() {
         .parse::<usize>()
         .unwrap_or(0);
     if tmp > 0 {
-        DOWNGRADE_START_CHECK.store(tmp * 1000, Ordering::SeqCst);
+        DOWNGRADE_START_CHECK.store(tmp.saturating_mul(1000), Ordering::SeqCst);
     }
     log::info!(
         "DOWNGRADE_START_CHECK: {}s",
@@ -358,7 +359,7 @@ async fn check_cmd(cmd: &str, limiter: Limiter) -> String {
             if let Some(v) = fds.next() {
                 if let Ok(v) = v.parse::<usize>() {
                     // 0 = 关闭自动降级的时间门槛
-                    DOWNGRADE_START_CHECK.store(v * 1000, Ordering::SeqCst);
+                    DOWNGRADE_START_CHECK.store(v.saturating_mul(1000), Ordering::SeqCst);
                 }
             } else {
                 res = format!("{}s\n", DOWNGRADE_START_CHECK.load(Ordering::SeqCst) / 1000);
@@ -466,7 +467,6 @@ async fn io_loop(
     listener_console: Option<TcpListener>,
     key: &str,
 ) {
-    check_params();
     // 总带宽限速器只创建一次并登记到 LIMITER；io_loop 因监听异常重启时复用同一实例，
     // 这样 api-server 热更新的 set_speed_limit 不会因为重建 Limiter 而丢失。
     let limiter = match LIMITER.get() {

@@ -35,12 +35,12 @@ fn main() -> ResultType<()> {
     // 在线 peer 数由 RendezvousServer 维护（io_loop 每 3s 刷新），agent 心跳实时取值。
     // 原实现的 ONLINE_PEERS 原子量从未被写入，peers 恒为 0。
     node_agent::set_peers_getter(rendezvous_server::online_peers);
-    node_agent::start("hbbs");
     let port = get_arg_or("port", RENDEZVOUS_PORT.to_string()).parse::<i32>()?;
-    if port < 3 {
+    if !(3..=65533).contains(&port) {
         bail!("Invalid port");
     }
     let bind_addr = parse_bind_address(&get_arg("bind"))?;
+    node_agent::start_with_port("hbbs", port as u16);
     let rmem = get_arg("rmem").parse::<usize>().unwrap_or(RMEM);
     let serial: i32 = get_arg("serial").parse().unwrap_or(0);
     crate::common::check_software_update();

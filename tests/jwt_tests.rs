@@ -17,3 +17,17 @@ async fn test_verify_token() {
     println!("Token Verification Result: {:?}", result);
     assert!(result.is_ok(), "Token should be valid");
 }
+
+#[test]
+fn expired_malformed_and_wrong_signature_tokens_are_rejected() {
+    std::env::set_var("RUSTDESK_API_JWT_KEY", "testjwt");
+    assert!(jwt::verify_token(&jwt::generate_token(1, -60).unwrap()).is_err());
+    assert!(jwt::verify_token("not-a-jwt").is_err());
+    assert!(jwt::verify_token("").is_err());
+    let claims = serde_json::json!({ "user_id": 1, "exp": chrono::Utc::now().timestamp() + 3600 });
+    let token = jsonwebtoken::encode(
+        &jsonwebtoken::Header::default(), &claims,
+        &jsonwebtoken::EncodingKey::from_secret(b"different-test-key"),
+    ).unwrap();
+    assert!(jwt::verify_token(&token).is_err());
+}
