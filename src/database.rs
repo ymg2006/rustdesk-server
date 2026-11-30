@@ -38,12 +38,9 @@ pub struct Database {
 #[derive(Default)]
 pub struct Peer {
     pub guid: Vec<u8>,
-    pub id: String,
     pub uuid: Vec<u8>,
     pub pk: Vec<u8>,
-    pub user: Option<Vec<u8>>,
     pub info: String,
-    pub status: Option<i64>,
 }
 
 impl Database {
@@ -95,7 +92,7 @@ impl Database {
     pub async fn get_peer(&self, id: &str) -> ResultType<Option<Peer>> {
         Ok(sqlx::query_as!(
             Peer,
-            "select guid, id, uuid, pk, user, status, info from peer where id = ?",
+            "select guid, uuid, pk, info from peer where id = ?",
             id
         )
         .fetch_optional(self.pool.get().await?.deref_mut())

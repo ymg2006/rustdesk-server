@@ -1,10 +1,8 @@
 use clap::App;
-mod common;
-mod relay_server;
+use hbbs::{common, node_agent, relay_server};
 use flexi_logger::*;
 use hbb_common::{bail, config::RELAY_PORT, ResultType};
 use relay_server::*;
-mod node_agent;
 mod version;
 
 fn main() -> ResultType<()> {

@@ -192,14 +192,12 @@ fn is_trusted_proxy(ip: IpAddr) -> bool {
         })
 }
 
-#[allow(dead_code)]
 pub(crate) fn get_expired_time() -> Instant {
     let now = Instant::now();
     now.checked_sub(std::time::Duration::from_secs(3600))
         .unwrap_or(now)
 }
 
-#[allow(dead_code)]
 pub(crate) fn test_if_valid_server(host: &str, name: &str) -> ResultType<SocketAddr> {
     use std::net::ToSocketAddrs;
     let res = if host.contains(':') {
@@ -216,7 +214,6 @@ pub(crate) fn test_if_valid_server(host: &str, name: &str) -> ResultType<SocketA
     res
 }
 
-#[allow(dead_code)]
 pub(crate) fn get_servers(s: &str, tag: &str) -> Vec<String> {
     let servers: Vec<String> = s
         .split(',')
@@ -227,7 +224,6 @@ pub(crate) fn get_servers(s: &str, tag: &str) -> Vec<String> {
     servers
 }
 
-#[allow(dead_code)]
 #[inline]
 fn arg_name(name: &str) -> String {
     name.to_uppercase().replace('_', "-")
@@ -246,14 +242,12 @@ pub fn load_env_file() {
     }
 }
 
-#[allow(dead_code)]
 #[inline]
 pub fn set_arg(name: &str, value: &str) {
     std::env::set_var(arg_name(name), value);
     std::env::set_var(arg_name(name).replace('-', "_"), value);
 }
 
-#[allow(dead_code)]
 pub fn init_args(args: &str, name: &str, about: &str) {
     let matches = App::new(name)
         .version(crate::version::VERSION)
@@ -285,7 +279,6 @@ pub fn init_args(args: &str, name: &str, about: &str) {
     }
 }
 
-#[allow(dead_code)]
 pub fn get_arg_opt(name: &str) -> Option<String> {
     let dashed = arg_name(name);
     let underscored = dashed.replace('-', "_");
@@ -310,19 +303,16 @@ pub fn get_arg_opt(name: &str) -> Option<String> {
     aliases.into_iter().next().map(|(_, value)| value)
 }
 
-#[allow(dead_code)]
 #[inline]
 pub fn get_arg(name: &str) -> String {
     get_arg_or(name, "".to_owned())
 }
 
-#[allow(dead_code)]
 #[inline]
 pub fn get_arg_or(name: &str, default: String) -> String {
     get_arg_opt(name).unwrap_or(default)
 }
 
-#[allow(dead_code)]
 #[inline]
 pub fn now() -> u64 {
     SystemTime::now()

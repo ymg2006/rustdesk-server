@@ -282,6 +282,8 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
+          # 1.100.1 fails to load the SQLx macro DLL on the Windows runner.
+          toolchain: "1.99.1"
           targets: x86_64-pc-windows-msvc
 
       - name: Show version

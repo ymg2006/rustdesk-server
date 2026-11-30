@@ -17,6 +17,19 @@ rustc --version | tee /results/toolchain.txt
 cargo llvm-cov --version | tee -a /results/toolchain.txt
 cargo llvm-cov show-env --sh > /results/coverage-env.sh
 source /results/coverage-env.sh
+# Old workspace binaries retain coverage maps for deleted or moved source lines.
+# Rebuild these packages while keeping downloaded and compiled dependency caches.
+python3 - <<'PY'
+from pathlib import Path
+cache = Path('/cache/target')
+if cache.resolve() != cache or cache.is_symlink():
+    raise SystemExit('Refusing to clean a redirected test cache')
+cache.mkdir(exist_ok=True)
+tag = cache / 'CACHEDIR.TAG'
+if not tag.exists():
+    tag.write_text('Signature: 8a477f597d28d172789f06886806bc55\n')
+PY
+cargo clean --package hbbs --package hbb_common --target-dir "$CARGO_LLVM_COV_TARGET_DIR" > /results/coverage-clean.log 2>&1
 python3 - <<'PY'
 from pathlib import Path
 for profile in Path('/cache/target').glob('*.profraw'):

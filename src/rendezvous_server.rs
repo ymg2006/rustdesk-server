@@ -1185,10 +1185,8 @@ impl RendezvousServer {
         let ip = addr.ip().to_string();
         if id.len() < 6 || id.len() > MAX_PEER_ID_LEN {
             return Err(UUID_MISMATCH);
-            //return Err(send_rk_res(socket, addr, UUID_MISMATCH).await);
         } else if !self.check_ip_blocker(&ip, &id).await {
             return Err(TOO_FREQUENT);
-            //return Err(send_rk_res(socket, addr, TOO_FREQUENT).await);
         }
         let peer = self.pm.get_or(&id).await;
         let (changed, ip_changed) = {
@@ -1208,7 +1206,6 @@ impl RendezvousServer {
                         );
                         drop(peer);
                         return Err(UUID_MISMATCH);
-                        //return Err(send_rk_res(socket, addr, UUID_MISMATCH).await);
                     }
                 } else {
                     log::warn!(
@@ -1219,7 +1216,6 @@ impl RendezvousServer {
                     );
                     drop(peer);
                     return Err(UUID_MISMATCH);
-                    //return Err(send_rk_res(socket, addr, UUID_MISMATCH).await);
                 }
                 let ip_changed = peer.info.ip != ip;
                 (
@@ -2489,20 +2485,6 @@ async fn test_hbbs(addr: SocketAddr) -> ResultType<()> {
           }
         }
     }
-}
-
-#[inline]
-async fn send_rk_res(
-    socket: &mut FramedSocket,
-    addr: SocketAddr,
-    res: register_pk_response::Result,
-) -> ResultType<()> {
-    let mut msg_out = RendezvousMessage::new();
-    msg_out.set_register_pk_response(RegisterPkResponse {
-        result: res.into(),
-        ..Default::default()
-    });
-    socket.send(&msg_out, addr).await
 }
 
 async fn create_udp_listener(

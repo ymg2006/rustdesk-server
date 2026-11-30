@@ -90,7 +90,8 @@ jobs:
       - name: Install toolchain
         uses: actions-rs/toolchain@v1
         with:
-          toolchain: "stable"
+          # 1.100.1 fails to load the SQLx macro DLL on the Windows runner.
+          toolchain: "1.99.1"
           override: true
           default: true
           components: rustfmt

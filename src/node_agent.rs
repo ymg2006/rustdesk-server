@@ -106,9 +106,6 @@ const NODE_SECRET_FILE: &str = ".node_secret";
 const LAN_ADDR_MAX: usize = 4;
 
 /// 注册中继列表热更新回调（hbbs 启动时调用）。
-///
-/// hbbr 不注册该回调，因此在 hbbr 二进制里是 dead_code，显式允许。
-#[allow(dead_code)]
 pub fn set_relay_apply(f: RelayApply) {
     let _ = RELAY_APPLY.set(f);
 }
@@ -118,7 +115,6 @@ pub fn set_relay_apply(f: RelayApply) {
 /// 与 `set_relay_apply` 分开是必要的：下发列表是**整体替换**，而剔除是
 /// **只减不增**。调度结果为空时前者按设计保留旧列表，于是"管理员下线"
 /// 永远不生效；后者专门用来把下线地址从保留的列表里删掉。
-#[allow(dead_code)]
 pub fn set_relay_remove(f: RelayRemove) {
     let _ = RELAY_REMOVE.set(f);
 }
@@ -139,8 +135,6 @@ pub fn set_conns_getter(f: CountGetter) {
 /// 注册在线 peer 数取值回调（hbbs 启动时传入 `rendezvous_server::online_peers`）。
 ///
 /// 原实现的 `ONLINE_PEERS` 从未被写入，hbbs 心跳的 peers 恒为 0。
-/// hbbr 不注册该回调，因此在 hbbr 二进制里是 dead_code，显式允许。
-#[allow(dead_code)]
 pub fn set_peers_getter(f: CountGetter) {
     let _ = PEERS_GETTER.set(f);
 }
@@ -148,8 +142,7 @@ pub fn set_peers_getter(f: CountGetter) {
 /// 注册带宽累计字节取值回调（hbbr 启动时传入 `relay_server::relay_bytes`）。
 ///
 /// 注册后心跳的 `bw_in` / `bw_out` 用"两次心跳之间的中继转发字节差"算 bit/s；
-/// 未注册（hbbs）时退回 Linux `/proc/net/dev`。hbb 不注册因此显式允许 dead_code。
-#[allow(dead_code)]
+/// 未注册（hbbs）时退回 Linux `/proc/net/dev`。
 pub fn set_bw_getter(f: BwGetter) {
     let _ = BW_GETTER.set(f);
 }

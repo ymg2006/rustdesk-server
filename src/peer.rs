@@ -17,11 +17,9 @@ use std::{
 };
 
 type IpBlockMap = HashMap<String, ((u32, Instant), (HashSet<String>, Instant))>;
-type UserStatusMap = HashMap<Vec<u8>, Arc<(Option<Vec<u8>>, bool)>>;
 type IpChangesMap = HashMap<String, (Instant, HashMap<String, i32>)>;
 lazy_static::lazy_static! {
     pub(crate) static ref IP_BLOCKER: Mutex<IpBlockMap> = Default::default();
-    pub(crate) static ref USER_STATUS: RwLock<UserStatusMap> = Default::default();
     pub(crate) static ref IP_CHANGES: Mutex<IpChangesMap> = Default::default();
 }
 pub const IP_CHANGE_DUR: u64 = 180;
@@ -82,17 +80,17 @@ impl PeerMap {
 
     pub(crate) async fn new() -> ResultType<Self> {
         let db = get_arg_opt("DB_URL").unwrap_or_else(|| {
-            let mut db = "db_v2.sqlite3".to_owned();
+            let db = "db_v2.sqlite3".to_owned();
             #[cfg(all(windows, not(debug_assertions)))]
-            {
+            let db = {
                 if let Some(path) = hbb_common::config::Config::icon_path().parent() {
-                    db = format!("{}\\{}", path.to_str().unwrap_or("."), db);
+                    format!("{}\\{}", path.to_str().unwrap_or("."), db)
+                } else {
+                    db
                 }
-            }
+            };
             #[cfg(not(windows))]
-            {
-                db = format!("./{db}");
-            }
+            let db = format!("./{db}");
             db
         });
         log::info!("DB_URL={}", db);
@@ -156,9 +154,7 @@ impl PeerMap {
                 guid: v.guid,
                 uuid: v.uuid.into(),
                 pk: v.pk.into(),
-                // user: v.user,
                 info: serde_json::from_str::<PeerInfo>(&v.info).unwrap_or_default(),
-                // disabled: v.status == Some(0),
                 ..Default::default()
             };
             let peer = Arc::new(RwLock::new(peer));
