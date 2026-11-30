@@ -871,6 +871,20 @@ async fn relay(
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn hot_limits_preserve_unspecified_values_and_console_number_format() {
+        let original = LIMIT_SPEED.load(Ordering::SeqCst);
+        let single = SINGLE_BANDWIDTH.load(Ordering::SeqCst);
+        let total = TOTAL_BANDWIDTH.load(Ordering::SeqCst);
+        apply_limits(Some(1536 * 1024), None, None, None, None);
+        assert_eq!(SINGLE_BANDWIDTH.load(Ordering::SeqCst), single);
+        assert_eq!(TOTAL_BANDWIDTH.load(Ordering::SeqCst), total);
+        assert_eq!(check_cmd("ls", Limiter::new(f64::INFINITY)).await, "1.5Mb/s\n");
+        apply_limits(Some(0), None, None, None, None);
+        assert!(speed_limit(LIMIT_SPEED.load(Ordering::SeqCst)).is_infinite());
+        apply_limits(Some(original), None, None, None, None);
+    }
+
     struct TestStream {
         data: Option<BytesMut>,
         blocked: bool,

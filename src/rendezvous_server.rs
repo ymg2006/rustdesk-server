@@ -50,7 +50,7 @@ enum Data {
     RelayServers0(String),
     ScheduledRelayServers(String),
     RelayLoads(HashMap<String, i32>),
-    RelayServers(RelayServers),
+    RelayServers(Arc<RelayServers>, RelayServers),
     /// 从当前中继列表里剔除指定地址（管理员手动下线）。
     RelayRemove(Vec<String>),
 }
@@ -160,6 +160,18 @@ struct RelayInfo {
     capacity: i32,
 }
 type RelayInfos = Vec<RelayInfo>;
+
+fn preferred_scheduled_relay<'a>(
+    servers: &'a RelayServers,
+    infos: &[RelayInfo],
+    loads: &HashMap<String, i32>,
+) -> Option<&'a str> {
+    servers.iter().find_map(|address| {
+        let capacity = infos.iter().find(|info| info.address == *address)?.capacity;
+        let load = loads.get(&relay_connect_address(address)).copied().unwrap_or(0);
+        (i64::from(load) * 10 < i64::from(capacity) * 8).then_some(address.as_str())
+    })
+}
 /// Cached load: (host_with_port, connections)
 type RelayLoads = Arc<Mutex<HashMap<String, i32>>>;
 const CHECK_RELAY_TIMEOUT: u64 = 3_000;
@@ -718,7 +730,11 @@ impl RendezvousServer {
                         Data::Msg(msg, addr) => { allow_err!(socket.send(msg.as_ref(), addr).await); }
                         Data::RelayServers0(rs) => { self.parse_relay_servers(&rs); self.cluster_relay_order = false; }
                         Data::ScheduledRelayServers(rs) => { self.parse_relay_servers(&rs); self.cluster_relay_order = true; }
-                        Data::RelayServers(rs) => { self.relay_servers = Arc::new(rs); }
+                        Data::RelayServers(baseline, rs) => {
+                            if Arc::ptr_eq(&baseline, &self.relay_servers0) {
+                                self.relay_servers = Arc::new(rs);
+                            }
+                        }
                         Data::RelayRemove(addrs) => { self.remove_relay_servers(&addrs); }
                         Data::RelayLoads(loads) => { *self.relay_loads.lock().await = loads; }
                     }
@@ -2420,7 +2436,7 @@ async fn check_relay_servers(rs0: Arc<RelayServers>, tx: Sender) {
         slots.iter().flatten().cloned().collect()
     };
     if !rs.is_empty() {
-        try_queue_data(&tx, Data::RelayServers(rs));
+        try_queue_data(&tx, Data::RelayServers(rs0, rs));
     }
     let loads = std::mem::take(&mut *loads.lock().await);
     try_queue_data(&tx, Data::RelayLoads(loads));
@@ -2559,6 +2575,36 @@ fn get_symmetric_key_from_msg(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scheduled_relays_follow_priority_with_exact_addresses_and_capacity() {
+        let infos = normalize_relay_entries("relay.example:21117:100,relay.example:21118:100,[2001:db8::1]:21117:50");
+        let servers = infos.iter().map(|info| info.address.clone()).collect();
+        let mut loads = HashMap::from([
+            ("relay.example:21117".to_owned(), 70),
+            ("relay.example:21118".to_owned(), 0),
+            ("[2001:db8::1]:21117".to_owned(), 5),
+        ]);
+        assert_eq!(preferred_scheduled_relay(&servers, &infos, &loads), Some("relay.example:21117"));
+        loads.insert("relay.example:21117".to_owned(), 80);
+        assert_eq!(preferred_scheduled_relay(&servers, &infos, &loads), Some("relay.example:21118"));
+        loads.insert("relay.example:21118".to_owned(), 100);
+        assert_eq!(preferred_scheduled_relay(&servers, &infos, &loads), Some("[2001:db8::1]:21117"));
+        loads.insert("[2001:db8::1]:21117".to_owned(), 40);
+        assert_eq!(preferred_scheduled_relay(&servers, &infos, &loads), None);
+    }
+
+    #[tokio::test]
+    async fn cluster_updates_respect_the_bounded_internal_queue() {
+        let (tx, mut rx) = mpsc::channel(1);
+        set_relay_update_tx(tx);
+        assert!(!apply_relay_list(Vec::new()));
+        assert!(apply_relay_list(vec!["relay.example:21117".to_owned()]));
+        assert!(!remove_relay_list(vec!["relay.example:21117".to_owned()]));
+        assert!(matches!(rx.recv().await, Some(Data::ScheduledRelayServers(value)) if value == "relay.example:21117"));
+        assert!(remove_relay_list(vec!["relay.example:21117".to_owned()]));
+        assert!(matches!(rx.recv().await, Some(Data::RelayRemove(value)) if value == vec!["relay.example:21117"]));
+    }
 
     fn validate_auth(
         supplied_licence_key: &str,

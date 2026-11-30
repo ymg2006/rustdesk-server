@@ -267,47 +267,22 @@ fn load_node_secret() -> (String, std::path::PathBuf) {
 
 /// 原子写节点密钥缓存：先写 `.node_secret.tmp`，再 rename 覆盖正式文件。
 ///
-/// POSIX 上 rename 覆盖是原子的（读方要么看到旧内容、要么看到新内容，不会读到
-/// 半个密钥）；Windows 上 rename 不能覆盖已存在文件，先删再改名（开发机场景，
-/// 非原子）。unix 上把临时文件权限收紧为 0600——密钥不该让同机其他用户可读。
+/// Publish a complete file atomically, retaining the old cache if replacement fails.
+/// NamedTempFile restricts access at creation on Unix and supports replacement on Windows.
 fn save_secret_atomic(path: &std::path::Path, secret: &str) -> bool {
     use std::io::Write;
-    let mut tmp_os = path.as_os_str().to_os_string();
-    tmp_os.push(".tmp");
-    let tmp = std::path::PathBuf::from(tmp_os);
-    let mut file = match std::fs::File::create(&tmp) {
-        Ok(f) => f,
-        Err(e) => {
-            log::warn!("[node-agent] 创建节点密钥临时文件 {:?} 失败: {}", tmp, e);
-            return false;
-        }
-    };
-    let write_res = file
-        .write_all(format!("{}\n", secret).as_bytes())
-        .and_then(|_| file.sync_all());
-    if let Err(e) = write_res {
-        log::warn!("[node-agent] 写节点密钥临时文件 {:?} 失败: {}", tmp, e);
-        let _ = std::fs::remove_file(&tmp);
+    let result = (|| -> std::io::Result<()> {
+        let parent = path.parent().filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new("."));
+        let mut file = tempfile::NamedTempFile::new_in(parent)?;
+        writeln!(file, "{}", secret)?;
+        file.as_file().sync_all()?;
+        file.persist(path).map_err(|error| error.error)?;
+        Ok(())
+    })();
+    if let Err(error) = result {
+        log::warn!("[node-agent] 节点密钥缓存落盘失败 {:?}: {}", path, error);
         return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
-    }
-    if let Err(e) = std::fs::rename(&tmp, path) {
-        // Windows：rename 不能覆盖已存在文件，先删再改名
-        let _ = std::fs::remove_file(path);
-        if let Err(e2) = std::fs::rename(&tmp, path) {
-            log::warn!(
-                "[node-agent] 节点密钥缓存落盘失败 {:?}: {}（重试: {}）",
-                path,
-                e,
-                e2
-            );
-            let _ = std::fs::remove_file(&tmp);
-            return false;
-        }
     }
     true
 }
@@ -1528,5 +1503,82 @@ mod win_metrics {
             return None;
         }
         Some(u64::from(status.memory_load.min(100)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn serve_response(status: &str, body: &str) -> (String, std::thread::JoinHandle<String>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let response = format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+        let thread = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                let mut byte = [0];
+                assert_eq!(stream.read(&mut byte).unwrap(), 1);
+                request.push(byte[0]);
+                assert!(request.len() < 8192);
+            }
+            stream.write_all(response.as_bytes()).unwrap();
+            String::from_utf8(request).unwrap()
+        });
+        (url, thread)
+    }
+
+    #[test]
+    fn secret_rotation_authenticates_and_preserves_cache_on_empty_or_failed_responses() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut path = directory.path().join(".node_secret");
+        assert!(save_secret_atomic(&path, "old-test-secret"));
+        let mut current = "old-test-secret".to_owned();
+        let client = reqwest::blocking::Client::builder().no_proxy()
+            .timeout(Duration::from_secs(5)).build().unwrap();
+        for (status, body, updated) in [
+            ("200 OK", r#"{"code":0,"data":{"secret":"new-test-secret"}}"#, true),
+            ("200 OK", r#"{"code":0,"data":{"secret":""}}"#, false),
+            ("401 Unauthorized", r#"{"code":401}"#, false),
+            ("200 OK", r#"{"code":1,"data":{"secret":"rejected-test-secret"}}"#, false),
+        ] {
+            let previous = current.clone();
+            let (url, thread) = serve_response(status, body);
+            let result = pull_and_apply_secret(&client, &url, "test-key", &mut current, &mut path);
+            assert_eq!(matches!(result, SecretFetch::Updated), updated);
+            let request = thread.join().unwrap().to_ascii_lowercase();
+            assert!(request.starts_with("get /api/node/secret "));
+            assert!(request.contains("x-rustdesk-key: test-key\r\n"));
+            assert!(request.contains(&format!("x-node-secret: {previous}\r\n")));
+            assert_eq!(current, "new-test-secret");
+            assert_eq!(std::fs::read_to_string(&path).unwrap().trim(), current);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+    }
+
+    #[test]
+    fn remote_config_distinguishes_unlimited_from_unspecified() {
+        let cfg = serde_json::json!({"zero": 0, "null": null, "negative": -1, "float": 32.0});
+        assert_eq!(cfg_u64(&cfg, "zero"), Some(0));
+        assert_eq!(cfg_u64(&cfg, "null"), None);
+        assert_eq!(cfg_u64(&cfg, "missing"), None);
+        assert_eq!(cfg_u64(&cfg, "negative"), None);
+        assert_eq!(cfg_u64(&cfg, "float"), Some(32));
+        assert_eq!(normalize_threshold(0.66), Some(66));
+        assert_eq!(normalize_threshold(0.0), Some(0));
+        assert_eq!(normalize_threshold(f64::NAN), None);
+    }
+
+    #[test]
+    fn lan_candidates_are_private_deduplicated_and_bounded() {
+        let addrs = parse_lan_addrs("10.0.0.1,10.0.0.1:21117;127.0.0.1;8.8.8.8;192.168.0.1;172.16.0.1;10.0.0.2;10.0.0.3", 21117);
+        assert_eq!(addrs, vec!["10.0.0.1:21117", "192.168.0.1:21117", "172.16.0.1:21117", "10.0.0.2:21117"]);
     }
 }

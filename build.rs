@@ -16,21 +16,29 @@
 
 use std::process::Command;
 
-fn main() {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     // tag / 分支切换后重新生成。CI 是全新 checkout，Cargo.toml 的 mtime 一定会变，
     // 通常已能触发重跑；这里再盯一下 HEAD，覆盖「本地打 tag 后直接构建」的情况。
     println!("cargo:rerun-if-changed=.git/HEAD");
-
-    if std::env::var_os("BUILD_VERSION").is_none() {
-        if let Some(v) = version_from_git() {
-            std::env::set_var("BUILD_VERSION", v);
-        }
-    }
-    hbb_common::gen_version();
+    println!("cargo:rerun-if-changed=.git/refs");
+    println!("cargo:rerun-if-changed=.git/packed-refs");
+    println!("cargo:rerun-if-changed=Cargo.toml");
+    println!("cargo:rerun-if-env-changed=BUILD_VERSION");
+    let version = std::env::var("BUILD_VERSION")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .or_else(version_from_git)
+        .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned());
+    let build_date = hbb_common::chrono::Local::now().format("%Y-%m-%d %H:%M").to_string();
+    std::fs::write(
+        "src/version.rs",
+        format!("pub const VERSION: &str = {version:?};\n#[allow(dead_code)]\npub const BUILD_DATE: &str = {build_date:?};\n"),
+    )?;
+    Ok(())
 }
 
 /// 从 git tag 推导版本号。取不到（无 .git / 无匹配 tag / git 不可用）时返回 None，
-/// 由 `gen_version` 回落到 Cargo.toml。
+/// Falls back to the package version when Git metadata is unavailable.
 fn version_from_git() -> Option<String> {
     let out = Command::new("git")
         .args([
