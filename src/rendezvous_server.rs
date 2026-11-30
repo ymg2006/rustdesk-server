@@ -48,11 +48,56 @@ use std::{
 enum Data {
     Msg(Box<RendezvousMessage>, SocketAddr),
     RelayServers0(String),
+    ScheduledRelayServers(String),
     RelayLoads(HashMap<String, i32>),
     RelayServers(RelayServers),
+    /// 从当前中继列表里剔除指定地址（管理员手动下线）。
+    RelayRemove(Vec<String>),
 }
 
 const REG_TIMEOUT: i64 = 30_000;
+
+/// 集群 agent 热更新中继列表用的发送端（在 start() 中注入）。
+/// 用 once_cell 而非 OnceLock，兼容较老的 rustc。
+static RELAY_UPDATE_TX: once_cell::sync::OnceCell<Sender> =
+    once_cell::sync::OnceCell::new();
+
+/// 记录热更新通道（由 RendezvousServer::start() 调用）。
+fn set_relay_update_tx(tx: Sender) {
+    let _ = RELAY_UPDATE_TX.set(tx);
+}
+
+/// 供集群 agent 调用：把调度后的中继列表热更新到正在运行的 hbbs，无需重启。
+///
+/// 走与启动时相同的 parse_relay_servers 路径，因此 relay_servers0
+/// （健康检查基准）与 relay_servers（实际下发）会一起更新。
+///
+/// 列表**顺序即调度优先级**：api-server 已按分数排好序，选中继时按顺序优先，
+/// 不再做轮转（轮转会让"人工权重/调度权重"在选路上完全看不出效果）。
+pub fn apply_relay_list(list: Vec<String>) -> bool {
+    if list.is_empty() {
+        return false;
+    }
+    match RELAY_UPDATE_TX.get() {
+        Some(tx) => try_queue_data(tx, Data::ScheduledRelayServers(list.join(","))),
+        None => false,
+    }
+}
+
+/// 供集群 agent 调用：从当前中继列表里剔除指定地址（管理员手动下线的中继）。
+///
+/// 为什么需要它：调度结果为空时 agent 按设计保留旧列表，于是"下线"永远不生效
+/// （空列表分支不会去覆盖）。这里给一条**只减不增**的路径：把下线地址从保留的
+/// 列表里删掉，删到空则保留原列表（避免把中继全清空导致客户端无中继可用）。
+pub fn remove_relay_list(remove: Vec<String>) -> bool {
+    if remove.is_empty() {
+        return false;
+    }
+    match RELAY_UPDATE_TX.get() {
+        Some(tx) => try_queue_data(tx, Data::RelayRemove(remove)),
+        None => false,
+    }
+}
 type TcpStreamSink = SplitSink<Framed<TcpStream, BytesCodec>, Bytes>;
 type WsSink = SplitSink<tokio_tungstenite::WebSocketStream<TcpStream>, tungstenite::Message>;
 struct SafeWsSink {
@@ -394,6 +439,18 @@ fn validate_connection_auth_with(
     }
 }
 
+/// 在线 peer 数（最近 REG_TIMEOUT 内有注册/心跳）。
+///
+/// 由 io_loop 每 3s 从 PeerMap 刷新一次；集群 agent 心跳通过 [`online_peers`]
+/// 注册的 getter 实时读取。原实现里 `node_agent::ONLINE_PEERS` 从未被写入，
+/// hbbs 上报的 peers 恒为 0。
+static ONLINE_PEERS: AtomicUsize = AtomicUsize::new(0);
+
+/// 供 `node_agent::set_peers_getter` 注册的取值函数（必须是无捕获的 fn）。
+pub fn online_peers() -> usize {
+    ONLINE_PEERS.load(Ordering::Relaxed)
+}
+
 #[derive(Clone)]
 struct Inner {
     serial: i32,
@@ -414,6 +471,7 @@ pub struct RendezvousServer {
     relay_servers: Arc<RelayServers>,
     relay_servers0: Arc<RelayServers>,
     relay_infos: RelayInfos,
+    cluster_relay_order: bool,
     relay_loads: RelayLoads,
     rendezvous_servers: Arc<Vec<String>>,
     inner: Arc<Inner>,
@@ -455,6 +513,7 @@ impl RendezvousServer {
             .clamp(256, 131_072);
         let (tx, mut rx) = mpsc::channel::<Data>(internal_queue_capacity);
         log::info!("INTERNAL_QUEUE_CAPACITY={}", internal_queue_capacity);
+        set_relay_update_tx(tx.clone());
         let software_url = get_arg("software-url");
         let version = hbb_common::get_version_from_url(&software_url);
         if !version.is_empty() {
@@ -483,6 +542,7 @@ impl RendezvousServer {
             relay_servers: Default::default(),
             relay_servers0: Default::default(),
             relay_infos: Default::default(),
+            cluster_relay_order: false,
             relay_loads: Default::default(),
             rendezvous_servers: Arc::new(rendezvous_servers),
             inner: Arc::new(Inner {
@@ -634,6 +694,7 @@ impl RendezvousServer {
         loop {
             tokio::select! {
                 _ = timer_check_relay.tick() => {
+                    ONLINE_PEERS.store(self.pm.online_count(REG_TIMEOUT).await, Ordering::Relaxed);
                     if self.relay_servers0.len() > 1
                         && self
                             .relay_check_running
@@ -655,8 +716,10 @@ impl RendezvousServer {
                 Some(data) = rx.recv() => {
                     match data {
                         Data::Msg(msg, addr) => { allow_err!(socket.send(msg.as_ref(), addr).await); }
-                        Data::RelayServers0(rs) => { self.parse_relay_servers(&rs); }
+                        Data::RelayServers0(rs) => { self.parse_relay_servers(&rs); self.cluster_relay_order = false; }
+                        Data::ScheduledRelayServers(rs) => { self.parse_relay_servers(&rs); self.cluster_relay_order = true; }
                         Data::RelayServers(rs) => { self.relay_servers = Arc::new(rs); }
+                        Data::RelayRemove(addrs) => { self.remove_relay_servers(&addrs); }
                         Data::RelayLoads(loads) => { *self.relay_loads.lock().await = loads; }
                     }
                 }
@@ -786,7 +849,7 @@ impl RendezvousServer {
                     if self.pm.is_in_memory(&ph.id).await {
                         self.handle_udp_punch_hole_request(addr, ph, key).await?;
                     } else {
-                        // not in memory, fetch from db with spawn in case blocking me
+                        // Keep database lookups off the UDP receive loop.
                         let mut me = self.clone();
                         let key = key.to_owned();
                         tokio::spawn(async move {
@@ -1740,6 +1803,42 @@ impl RendezvousServer {
         self.relay_infos = infos;
     }
 
+    /// 从当前中继列表里剔除指定地址（管理员手动下线）。
+    ///
+    /// 与 `parse_relay_servers` 的区别：这里**只减不增**，且两处状态一起剔除
+    /// （`relay_servers0` 是健康检查基准，只改 `relay_servers` 会在下次
+    /// check_relay_servers 后把它加回来）。全部被剔除时保留原列表并告警：
+    /// 中继全清空会让客户端彻底没有中继可用，比"下线没生效"更糟。
+    fn remove_relay_servers(&mut self, addrs: &[String]) {
+        let keep = |list: &RelayServers| -> RelayServers {
+            list.iter()
+                .filter(|s| !addrs.iter().any(|a| a == *s))
+                .cloned()
+                .collect()
+        };
+        let new0 = keep(&self.relay_servers0);
+        if new0.is_empty() {
+            log::warn!(
+                "调度下线的中继 {:?} 覆盖了全部中继，保留原列表避免无中继可用",
+                addrs
+            );
+            return;
+        }
+        let new_servers = keep(&self.relay_servers);
+        // relay_infos 同步剔除，否则被下线地址的 capacity 会残留
+        self.relay_infos
+            .retain(|info| !addrs.iter().any(|a| a == &info.address));
+        self.relay_servers0 = Arc::new(new0.clone());
+        // relay_servers 可能被 check_relay_servers 换成只剩存活项的列表，
+        // 剔除后为空说明原本就全部不存活，回落到新的基准列表。
+        self.relay_servers = Arc::new(if new_servers.is_empty() {
+            new0
+        } else {
+            new_servers
+        });
+        log::info!("已按调度剔除下线中继: {:?}", addrs);
+    }
+
     async fn get_relay_server(&self, _pa: IpAddr, _pb: IpAddr) -> String {
         if self.relay_servers.is_empty() {
             return "".to_owned();
@@ -1747,6 +1846,11 @@ impl RendezvousServer {
             return self.relay_servers[0].clone();
         }
         let loads = self.relay_loads.lock().await.clone();
+        if self.cluster_relay_order {
+            if let Some(address) = preferred_scheduled_relay(&self.relay_servers, &self.relay_infos, &loads) {
+                return address.to_owned();
+            }
+        }
         let known: Vec<(&str, i32, i32)> = self
             .relay_servers
             .iter()
@@ -2262,20 +2366,23 @@ impl RendezvousServer {
 
 async fn check_relay_servers(rs0: Arc<RelayServers>, tx: Sender) {
     let mut futs = Vec::new();
-    let rs = Arc::new(Mutex::new(Vec::new()));
+    // 存活结果按 rs0 的**下标**回填，而不是"探测完就 push"。
+    // 早先的写法顺序 = 探测完成先后，等于把 api-server 排好的调度顺序彻底打乱，
+    // 于是人工权重/调度权重在最终选路上看不出任何效果。
+    let alive: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(vec![None; rs0.len()]));
     let loads = Arc::new(Mutex::new(HashMap::new()));
-    for x in rs0.iter() {
+    for (i, x) in rs0.iter().enumerate() {
         let host = relay_connect_address(x);
-        let rs = rs.clone();
+        let alive = alive.clone();
         let loads = loads.clone();
         let x = x.clone();
         futs.push(tokio::spawn(async move {
             // Check relay liveness via FramedStream (existing behavior)
-            let alive = FramedStream::new(&host, None, CHECK_RELAY_TIMEOUT)
-                .await
-                .is_ok();
-            if alive {
-                rs.lock().await.push(x);
+            let is_alive = FramedStream::new(&host, None, CHECK_RELAY_TIMEOUT).await.is_ok();
+            if is_alive {
+                if let Some(slot) = alive.lock().await.get_mut(i) {
+                    *slot = Some(x);
+                }
                 // Query load via raw TCP (send 0x00, read JSON response)
                 // Use raw TcpStream because FramedStream adds length-delimited framing
                 use hbb_common::tokio::io::AsyncReadExt;
@@ -2307,8 +2414,14 @@ async fn check_relay_servers(rs0: Arc<RelayServers>, tx: Sender) {
     }
     join_all(futs).await;
     log::debug!("check_relay_servers");
-    let rs = std::mem::take(&mut *rs.lock().await);
-    try_queue_data(&tx, Data::RelayServers(rs));
+    // 按调度顺序收集存活项（下标顺序 = rs0 顺序）
+    let rs: RelayServers = {
+        let slots = alive.lock().await;
+        slots.iter().flatten().cloned().collect()
+    };
+    if !rs.is_empty() {
+        try_queue_data(&tx, Data::RelayServers(rs));
+    }
     let loads = std::mem::take(&mut *loads.lock().await);
     try_queue_data(&tx, Data::RelayLoads(loads));
 }
