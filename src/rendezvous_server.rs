@@ -987,6 +987,8 @@ impl RendezvousServer {
                             });
                             Self::send_to_sink(sink, msg_out).await;
                         }
+                        // WebSocket registration and heartbeats share a persistent connection.
+                        return ws;
                     }
                 }
                 Some(rendezvous_message::Union::PunchHoleRequest(ph)) => {
@@ -1146,6 +1148,8 @@ impl RendezvousServer {
                         ..Default::default()
                     });
                     Self::send_to_sink(sink, msg_out).await;
+                    // Windows clients can query presence repeatedly over the same WebSocket.
+                    return ws;
                 }
                 _ => {}
             }
@@ -2792,6 +2796,60 @@ mod tests {
         let Some(rendezvous_message::Union::PunchHole(punch)) = response.union else { panic!("a WebSocket target must not receive FetchLocalAddr"); };
         assert!(punch.force_relay);
         assert_eq!(punch.nat_type.enum_value().unwrap(), NatType::SYMMETRIC);
+    }
+
+    #[tokio::test]
+    async fn websocket_presence_survives_heartbeats_and_repeated_queries() {
+        let (_directory, mut server, _rx) = test_server().await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut connection_server = server.clone();
+        let connection = tokio::spawn(async move {
+            let (stream, addr) = listener.accept().await.unwrap();
+            connection_server.handle_listener_inner(stream, addr, "", true).await.unwrap();
+        });
+        let stream = TcpStream::connect(address).await.unwrap();
+        let (mut client, _) = tokio_tungstenite::client_async(format!("ws://{address}"), stream).await.unwrap();
+        let id = "presence-heartbeat-peer";
+        let mut msg = RendezvousMessage::new();
+        msg.set_register_peer(RegisterPeer { id: id.into(), ..Default::default() });
+        client.send(tungstenite::Message::Binary(msg.write_to_bytes().unwrap().into())).await.unwrap();
+        let reply = timeout(1000, client.next()).await.unwrap().unwrap().unwrap().into_data();
+        let reply = RendezvousMessage::parse_from_bytes(&reply).unwrap();
+        let Some(rendezvous_message::Union::RegisterPeerResponse(reply)) = reply.union else { panic!("expected initial registration response"); };
+        assert!(reply.request_pk);
+
+        msg.set_register_pk(RegisterPk {
+            id: id.into(), uuid: vec![1; 16].into(), pk: vec![2; 32].into(), ..Default::default()
+        });
+        client.send(tungstenite::Message::Binary(msg.write_to_bytes().unwrap().into())).await.unwrap();
+        let reply = timeout(1000, client.next()).await.unwrap().unwrap().unwrap().into_data();
+        let reply = RendezvousMessage::parse_from_bytes(&reply).unwrap();
+        let Some(rendezvous_message::Union::RegisterPkResponse(reply)) = reply.union else { panic!("expected registration response"); };
+        assert_eq!(reply.result.enum_value().unwrap(), register_pk_response::Result::OK);
+
+        msg.set_register_peer(RegisterPeer { id: id.into(), ..Default::default() });
+        client.send(tungstenite::Message::Binary(msg.write_to_bytes().unwrap().into())).await.unwrap();
+        let reply = timeout(1000, client.next()).await.unwrap().unwrap().unwrap().into_data();
+        let reply = RendezvousMessage::parse_from_bytes(&reply).unwrap();
+        let Some(rendezvous_message::Union::RegisterPeerResponse(reply)) = reply.union else { panic!("expected heartbeat response"); };
+        assert!(!reply.request_pk);
+
+        // A live WebSocket must preserve presence even after the UDP registration timeout.
+        let peer = server.pm.get_in_memory(id).await.unwrap();
+        peer.write().await.last_reg_time = Instant::now() - Duration::from_millis(REG_TIMEOUT as u64 + 1);
+        msg.set_online_request(OnlineRequest { peers: vec![id.into(), "missing-peer".into()], ..Default::default() });
+        for _ in 0..2 {
+            client.send(tungstenite::Message::Binary(msg.write_to_bytes().unwrap().into())).await.unwrap();
+            let reply = timeout(1000, client.next()).await.unwrap().unwrap().unwrap().into_data();
+            let reply = RendezvousMessage::parse_from_bytes(&reply).unwrap();
+            let Some(rendezvous_message::Union::OnlineResponse(reply)) = reply.union else { panic!("expected presence response"); };
+            assert_eq!(&reply.states[..], &[0x80]);
+        }
+        client.close(None).await.unwrap();
+        timeout(1000, connection).await.unwrap().unwrap();
+        assert!(!server.has_live_ws_route(id).await);
+        assert_eq!(&server.peers_online_state(vec![id.into()]).await[..], &[0]);
     }
 
     #[tokio::test]
