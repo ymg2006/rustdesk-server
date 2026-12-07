@@ -14,7 +14,7 @@ import sqlite3
 with sqlite3.connect('/work/compile.sqlite3') as db:
     db.execute('CREATE TABLE IF NOT EXISTS peer (guid BLOB PRIMARY KEY NOT NULL, id VARCHAR(100) NOT NULL UNIQUE, uuid BLOB NOT NULL, pk BLOB NOT NULL, created_at DATETIME NOT NULL DEFAULT(current_timestamp), user BLOB, status TINYINT, note VARCHAR(300), info TEXT NOT NULL) WITHOUT ROWID')
 PY
-cargo build --locked --release --all-features --target x86_64-unknown-linux-musl > /results/static-build.log 2>&1
+cargo build --release --all-features --target x86_64-unknown-linux-musl > /results/static-build.log 2>&1
 mkdir -p /results/static
 cp /cache/static-target/x86_64-unknown-linux-musl/release/{hbbs,hbbr,rustdesk-utils} /results/static/
 for executable in /results/static/*; do

@@ -9,7 +9,9 @@ import tarfile
 root = pathlib.Path(__file__).resolve().parents[2]
 output = pathlib.Path(sys.argv[1]).resolve()
 output.mkdir(parents=True, exist_ok=True)
-files = [root / name for name in ("Cargo.toml", "Cargo.lock", "build.rs")]
+files = [root / name for name in ("Cargo.toml", "build.rs")]
+if (root / "Cargo.lock").is_file():
+    files.append(root / "Cargo.lock")
 for folder in ("src", "tests", "scripts", "libs/hbb_common/src", "libs/hbb_common/protos", "libs/hbb_common/examples"):
     files.extend(path for path in (root / folder).rglob("*") if path.is_file() and path.suffix in (".rs", ".proto", ".py", ".sh", ".ps1"))
 files.extend(root / "libs/hbb_common" / name for name in ("Cargo.toml", "build.rs"))

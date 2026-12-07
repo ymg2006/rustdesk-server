@@ -55,7 +55,7 @@ jobs:
         uses: actions-rs/cargo@v1
         with:
           command: build
-          args: --locked --release --all-features --target=${{ matrix.job.target }}
+          args: --release --all-features --target=${{ matrix.job.target }}
           use-cross: true
 
       - name: Prepare docker context
@@ -290,7 +290,7 @@ jobs:
         run: git describe --tags --long --match '[0-9]*' --match 'v[0-9]*' || echo "(无 tag，将回落到 Cargo.toml 的 version)"
 
       - name: Build hbbs / hbbr (Windows)
-        run: cargo build --locked --release --target x86_64-pc-windows-msvc --bin hbbs --bin hbbr
+        run: cargo build --release --target x86_64-pc-windows-msvc --bin hbbs --bin hbbr
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v4

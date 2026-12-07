@@ -36,11 +36,11 @@ for profile in Path('/cache/target').glob('*.profraw'):
     profile.unlink()
 PY
 set +e
-cargo test --locked --workspace --all-features --no-fail-fast > /results/unit.log 2>&1
+cargo test --workspace --all-features --no-fail-fast > /results/unit.log 2>&1
 unit_status=$?
 set -e
 printf '%s\n' "$unit_status" > /results/unit-exit-code.txt
-cargo build --locked --bins --target-dir "$CARGO_LLVM_COV_TARGET_DIR" > /results/build.log 2>&1
+cargo build --bins --target-dir "$CARGO_LLVM_COV_TARGET_DIR" > /results/build.log 2>&1
 set +e
 RUSTDESK_TEST_BIN_DIR="$CARGO_LLVM_COV_TARGET_DIR/debug" RUSTDESK_TEST_ARTIFACTS=/results/e2e-artifacts python3 tests/production_e2e.py > /results/e2e.log 2>&1
 e2e_status=$?
